@@ -3,19 +3,16 @@
 A Flask-based web application for trimming, multi-cut editing, previewing, and compressing videos using FFmpeg with customizable codecs, quality, and export settings..
 ## Main Interface
 
-![Main Interface](images/vtc3.png)
+![Main Interface](images/vtc3.webp)
 
-## Video and audio codec Changer
-
-![codec Converter](images/vtc4.png)
 
 ## Video Merger
 
-![Video Merger](images/vtc5.png)
+![Video Merger](images/vtc5.webp)
 
 ## Batch processing 
 
-![Batch Processing ](images/vtc2.png)
+![Batch Processing ](images/vtc2.webp)
 
 
 ## Prerequisites
