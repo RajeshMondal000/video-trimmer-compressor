@@ -106,7 +106,9 @@ class LibMPVController(QObject):
         if self._mpv is None:
             return  # queued message arriving after close()
         if name == "time-pos":
-            self._position = max(0.0, float(value or 0))
+            if value is None:  # unloading; not a real position
+                return
+            self._position = max(0.0, float(value))
             self.position_changed.emit(self._position)
         elif name == "duration":
             self._duration = max(0.0, float(value or 0))

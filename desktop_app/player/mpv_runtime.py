@@ -6,6 +6,8 @@ import os
 from pathlib import Path
 from typing import Any
 
+from desktop_app.runtime import FROZEN, bundle_root
+
 DLL_NAMES = ("libmpv-2.dll", "mpv-2.dll", "mpv-1.dll")
 
 # The handles must stay referenced, or Windows drops the DLL search directory.
@@ -14,8 +16,9 @@ _configured_dirs: set[str] = set()
 
 
 def _candidates() -> list[Path]:
-    root = Path(__file__).resolve().parents[2]
-    found = []
+    root = bundle_root()
+    # The installed app always uses its own copy first; MPV_HOME is for development.
+    found = [root / "resources" / "mpv"] if FROZEN else []
     configured = os.environ.get("MPV_HOME", "").strip().strip('"')
     if configured:
         found.append(Path(configured).expanduser())

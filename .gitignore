@@ -184,3 +184,5 @@ cython_debug/
 uploads/
 .vscode/
 node_modules
+# Bundled native binaries for packaging
+resources/

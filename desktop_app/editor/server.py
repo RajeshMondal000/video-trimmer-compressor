@@ -5,9 +5,9 @@ import hmac
 import os
 import secrets
 import shutil
-import subprocess
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from urllib.parse import quote
@@ -15,9 +15,17 @@ from urllib.parse import quote
 from flask import abort, jsonify, request
 from werkzeug.serving import make_server
 
-import app as editor
+from desktop_app.runtime import data_dir
+
+# Must be set before app.py is imported, so it never writes beside the program.
+_WORKSPACE = data_dir() / "editor"
+os.environ["VTC_UPLOAD_DIR"] = str(_WORKSPACE)
+
+import app as editor  # noqa: E402
 
 COOKIE = "vtc_token"
+STALE_AFTER = 7 * 24 * 3600  # sessions left behind by a crash
+_active: "EditorServer | None" = None
 
 # Qt WebEngine usually cannot decode H.264/AAC, so build a WebM copy for the
 # preview only when playback fails. Exports still use the original data.
@@ -46,18 +54,20 @@ PREVIEW_SCRIPT = """<script>
 
 class EditorServer:
     def __init__(self) -> None:
+        global _active
         self._token = secrets.token_urlsafe(32)
-        self._folder = Path(tempfile.mkdtemp(prefix="vtc_editor_"))
-        self._previews: set[subprocess.Popen] = set()
+        _WORKSPACE.mkdir(parents=True, exist_ok=True)
+        for old in _WORKSPACE.glob("session-*"):
+            if time.time() - old.stat().st_mtime > STALE_AFTER:
+                shutil.rmtree(old, ignore_errors=True)
+        self._folder = Path(tempfile.mkdtemp(prefix="session-", dir=_WORKSPACE))
         self._preview_lock = threading.Lock()
         editor.UPLOAD_FOLDER = str(self._folder)
+        editor._stopping.clear()
         editor.app.debug = False
-        editor.app.before_request(self._authorize)
-        editor.app.after_request(self._decorate)
-        editor.app.add_url_rule("/desktop/open", "desktop_open", self._open)
-        editor.app.add_url_rule("/desktop/preview", "desktop_preview", self._preview)
         self._server = make_server("127.0.0.1", 0, editor.app, threaded=True)
         self.base_url = f"http://127.0.0.1:{self._server.server_port}"
+        _active = self
         threading.Thread(target=self._server.serve_forever, daemon=True).start()
 
     def url(self, path: str = "/") -> str:
@@ -112,31 +122,27 @@ class EditorServer:
         with self._preview_lock:
             if not target.exists():
                 partial = target.with_suffix(".part.webm")
-                process = subprocess.Popen(
+                process = editor.TrackedPopen(
                     [ffmpeg, "-y", "-v", "error", "-i", str(source),
                      "-map", "0:v:0", "-map", "0:a:0?", "-vf", "scale=-2:'min(480,ih)'",
                      "-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "8", "-b:v", "1M",
                      "-c:a", "libopus", "-ac", "2", str(partial)])
-                self._previews.add(process)
                 code = process.wait()
-                self._previews.discard(process)
                 if code != 0:
                     return jsonify(error="Preview conversion failed"), 500
                 partial.replace(target)
         return jsonify(url=f"/uploads/{quote(target.name)}")
 
     def stop(self) -> None:
-        states = [editor.current_process]
-        states += [job["process"] for job in list(editor.merge_jobs.values())]
-        states += [job["process"] for batch in list(editor.batches.values()) for job in batch["jobs"]]
-        for state in states:
-            with state["lock"]:
-                state["cancel"] = True
-                process = state.get("proc")
-                if process and process.poll() is None:
-                    process.terminate()
-        for process in list(self._previews):
-            process.kill()
-        self._server.shutdown()
+        self._server.shutdown()  # no new requests first
+        finished = editor.stop_jobs()
         self._server.server_close()
-        shutil.rmtree(self._folder, ignore_errors=True)
+        if finished:  # otherwise a later start prunes the folder
+            shutil.rmtree(self._folder, ignore_errors=True)
+
+
+# Registered once per process, however many servers are started.
+editor.app.before_request(lambda: _active._authorize())
+editor.app.after_request(lambda response: _active._decorate(response))
+editor.app.add_url_rule("/desktop/open", "desktop_open", lambda: _active._open())
+editor.app.add_url_rule("/desktop/preview", "desktop_preview", lambda: _active._preview())

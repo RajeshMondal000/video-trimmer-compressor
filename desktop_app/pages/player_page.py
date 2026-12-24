@@ -1,7 +1,6 @@
 """Player page backed by the reusable libmpv controller."""
 from __future__ import annotations
 
-import shutil
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +23,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from desktop_app.runtime import find_tool
 from desktop_app.library.database import Bookmark, Library
 from desktop_app.library.tracker import WatchTracker
 from desktop_app.preferences import SHORTCUTS, Preferences
@@ -494,7 +494,7 @@ class PlayerPage(QWidget):
         self._probe_next()
 
     def _probe_next(self) -> None:
-        ffprobe = shutil.which("ffprobe")
+        ffprobe = find_tool("ffprobe")
         if not ffprobe or self._probe is not None or not self._probe_queue or self._shut_down:
             return
         item = self._probe_queue.pop(0)
@@ -536,6 +536,8 @@ class PlayerPage(QWidget):
         try:
             self.controller.stop()
             self._set_state("Stopped")
+            self.tracker.position = 0.0  # Stop means start over next time
+            self.tracker.flush()
         except Exception as exc:
             self._show_error("Stop failed", exc)
 
@@ -862,7 +864,7 @@ class PlayerPage(QWidget):
             QMessageBox.warning(self, "Playback error", message)
 
     def _on_position(self, position: float) -> None:
-        if position > 0 and self.tracker.path == self.current_file and self._state != "Ended":
+        if self.tracker.path == self.current_file and self._state in ("Playing", "Paused"):
             self.tracker.position = position
         if self._is_seeking or self.controller is None:
             return

@@ -1,9 +1,60 @@
 from flask import Flask, render_template, request, send_file, jsonify, send_from_directory
-import os, subprocess, json, threading, shutil, re
+import os, subprocess, json, threading, shutil, re, time
 from datetime import datetime
+from desktop_app.runtime import find_tool
 
 app = Flask(__name__)
-UPLOAD_FOLDER = "uploads"
+# The desktop app sets VTC_UPLOAD_DIR; the web app keeps uploads/ beside app.py.
+UPLOAD_FOLDER = os.environ.get("VTC_UPLOAD_DIR") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "uploads")
+
+# Track workers and FFmpeg processes so shutdown can stop and wait for them.
+_workers, _processes, _track_lock = [], [], threading.Lock()
+_stopping = threading.Event()
+
+
+class TrackedPopen(subprocess.Popen):
+    def __init__(self, *args, **kwargs):
+        with _track_lock:
+            if _stopping.is_set():
+                raise RuntimeError("Application is closing")
+            super().__init__(*args, **kwargs)
+            _processes[:] = [p for p in _processes if p.poll() is None] + [self]
+
+
+def _run_tracked(cmd):
+    with TrackedPopen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                      errors="replace") as proc:
+        out, err = proc.communicate()
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
+
+
+def _start_worker(thread):
+    with _track_lock:
+        _workers[:] = [t for t in _workers if t.is_alive()] + [thread]
+        thread.start()
+
+
+def stop_jobs(timeout=10.0):
+    """Stop all FFmpeg work. Returns True once every worker has finished."""
+    _stopping.set()
+    states = [current_process] + [j["process"] for j in list(merge_jobs.values())]
+    states += [j["process"] for b in list(batches.values()) for j in b["jobs"]]
+    for state in states:
+        state["cancel"] = True
+    deadline = time.monotonic() + timeout
+    while True:
+        with _track_lock:
+            running = [p for p in _processes if p.poll() is None]
+            workers = [t for t in _workers if t.is_alive()]
+        if not running and not workers:
+            _stopping.clear()
+            return True
+        if time.monotonic() > deadline:
+            return False
+        for proc in running:
+            proc.kill()
+        time.sleep(0.05)
 os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 
 progress_data = {"percent": 0, "done": False, "output": "", "error": "", "processing": False, "output_size": 0, "canceled": False, "messages": []}
@@ -56,7 +107,7 @@ def _run_ffmpeg_with_progress(cmd, total_seconds: float, base: float, weight: fl
     pstate = progress_ref if progress_ref is not None else progress_data
     cproc = process_ref if process_ref is not None else current_process
     try:
-        with subprocess.Popen(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, bufsize=1, universal_newlines=True) as proc:
+        with TrackedPopen(cmd, stderr=subprocess.PIPE, stdout=subprocess.DEVNULL, text=True, bufsize=1, universal_newlines=True) as proc:
             with cproc["lock"]:
                 cproc["proc"] = proc
             for line in proc.stderr:
@@ -89,7 +140,7 @@ def _run_ffmpeg_with_progress(cmd, total_seconds: float, base: float, weight: fl
             proc.wait()
             return proc.returncode
     except Exception:
-        result = subprocess.run(cmd, capture_output=True, text=True)
+        result = _run_tracked(cmd)
         return result.returncode
     finally:
         with cproc["lock"]:
@@ -99,18 +150,8 @@ def find_ffmpeg_bins():
     """Resolve ffmpeg and ffprobe executable paths dynamically.
     Returns tuple (ffmpeg_bin, ffprobe_bin, available: bool)
     """
-    ffmpeg_bin = shutil.which("ffmpeg")
-    ffprobe_bin = shutil.which("ffprobe")
-
-    # Fallback to common Windows installation path
-    if not ffmpeg_bin:
-        candidate = os.path.join("C:\\", "ffmpeg", "bin", "ffmpeg.exe")
-        if os.path.exists(candidate):
-            ffmpeg_bin = candidate
-    if not ffprobe_bin:
-        candidate = os.path.join("C:\\", "ffmpeg", "bin", "ffprobe.exe")
-        if os.path.exists(candidate):
-            ffprobe_bin = candidate
+    ffmpeg_bin = find_tool("ffmpeg")
+    ffprobe_bin = find_tool("ffprobe")
 
     available = bool(ffmpeg_bin and ffprobe_bin)
     return ffmpeg_bin, ffprobe_bin, available
@@ -382,7 +423,7 @@ def merge_start():
             progress["done"] = True
             progress["processing"] = False
 
-    threading.Thread(target=worker, daemon=True).start()
+    _start_worker(threading.Thread(target=worker, daemon=True))
     return jsonify({"job_id": job_id})
 
 @app.route('/merge/start_clips', methods=['POST'])
@@ -658,7 +699,7 @@ def merge_start_clips():
                     try: os.remove(p)
                     except Exception: pass
 
-    threading.Thread(target=worker, daemon=True).start()
+    _start_worker(threading.Thread(target=worker, daemon=True))
     return jsonify({"job_id": job_id})
 
 @app.route('/merge/status')
@@ -727,7 +768,7 @@ def run_ffmpeg_segments(input_path, keep_segments, crf, output_path, ffmpeg_bin,
             duration = max(0.0, e - s)
             part_file = os.path.join(UPLOAD_FOLDER, f"part_{unique_tag}_{i}.mp4")
             # Use input seek (-ss before -i) and duration (-t) with stream copy for fast/accurate splits
-            result = subprocess.run([
+            result = _run_tracked([
                     ffmpeg_bin,
                     "-hide_banner", "-y",
                     "-ss", str(s),
@@ -735,7 +776,7 @@ def run_ffmpeg_segments(input_path, keep_segments, crf, output_path, ffmpeg_bin,
                     "-t", str(duration),
                     "-c", "copy",
                     part_file
-                ], capture_output=True, text=True)
+                ])
             if result.returncode != 0:
                 raise Exception(f"FFmpeg segment creation failed: {result.stderr}")
             parts.append(part_file)
@@ -1243,13 +1284,13 @@ def batch_start():
                         pass
             t = threading.Thread(target=run_one)
             t.daemon = True
-            t.start()
+            _start_worker(t)
             threads.append(t)
         for t in threads:
             t.join()
         batches[batch_id]["completed"] = True
 
-    threading.Thread(target=_schedule, daemon=True).start()
+    _start_worker(threading.Thread(target=_schedule, daemon=True))
     return jsonify({"batch_id": batch_id, "jobs": [j["id"] for j in jobs], "concurrency": c})
 
 @app.route("/batch/status")
@@ -1507,7 +1548,7 @@ def index():
                 except Exception:
                     resolved_audio_kbps = 128
 
-            threading.Thread(
+            _start_worker(threading.Thread(
                 target=run_ffmpeg_segments,
                 args=(input_path, keep_segments, crf, output_path, ffmpeg_bin),
                 kwargs={
@@ -1522,7 +1563,7 @@ def index():
                     "audio_codec": audio_codec,
                     "container": container,
                 }
-            ).start()
+            ))
         return render_index(video_filename=None)
 
     return render_index(video_filename=None)
