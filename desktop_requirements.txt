@@ -1,6 +1,5 @@
-# Desktop-only dependencies. The existing requirements.txt remains unchanged
-# so the legacy Flask editor setup is not affected.
+# Desktop-only dependencies. requirements.txt belongs only to
+# the separate Flask web edition (app.py).
 PySide6>=6.8,<7
 mpv==1.0.8
 
-Flask>=3.0
