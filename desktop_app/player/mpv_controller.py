@@ -15,7 +15,8 @@ from desktop_app.player.mpv_runtime import load_mpv_module, require_c_numeric_lo
 
 OBSERVED = ("time-pos", "duration", "pause", "mute", "eof-reached",
             "track-list", "aid", "sid", "hwdec-current")
-TRACK_KEYS = ("id", "type", "title", "lang", "codec", "selected", "external")
+TRACK_KEYS = ("id", "type", "title", "lang", "codec", "selected", "external",
+              "external-filename", "demux-channel-count", "demux-channels")
 
 
 class PlaybackError(RuntimeError):
@@ -246,6 +247,16 @@ class LibMPVController(QObject):
         if not path.is_file():
             raise FileNotFoundError(f"Subtitle file does not exist: {path}")
         self._run(lambda player: player.sub_add(str(path), flags="select"))
+
+    # --- generic access for the feature services ---
+    def set_property(self, name: str, value: Any) -> None:
+        self._run(lambda player: setattr(player, name.replace("-", "_"), value))
+
+    def get_property(self, name: str) -> Any:
+        return self._read(name.replace("-", "_"))
+
+    def command(self, *args: Any) -> None:
+        self._run(lambda player: player.command(*args))
 
     # --- cached state ---
     @property

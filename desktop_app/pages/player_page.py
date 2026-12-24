@@ -25,6 +25,11 @@ from PySide6.QtWidgets import (
 
 from desktop_app.player.mpv_controller import LibMPVController
 from desktop_app.playlist.service import PLAYLIST_EXT, Item, PlaylistService, scan_folder
+from desktop_app.services.audio import AudioService
+from desktop_app.services.base import load_settings, save_settings
+from desktop_app.services.subtitles import SubtitleService
+from desktop_app.services.video import VideoService
+from desktop_app.widgets.settings_dialog import SettingsDialog
 from desktop_app.widgets.playlist_panel import PlaylistPanel, dropped_paths, format_time
 
 MEDIA_FILTER = (
@@ -68,7 +73,6 @@ class PlayerPage(QWidget):
         super().__init__(parent)
         self.controller: LibMPVController | None = None
         self.current_file: Path | None = None
-        self.pending_subtitle: Path | None = None
         self._engine_start_attempted = False
         self._shut_down = False
         self._is_seeking = False
@@ -81,6 +85,12 @@ class PlayerPage(QWidget):
         self.playlist = PlaylistService()
         data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
         self._state_file = state_file or Path(data_dir) / "last_playlist.m3u8"
+        self._settings_file = self._state_file.with_name("settings.json")
+        saved = load_settings(self._settings_file)
+        self.subtitles = SubtitleService(saved.get("subtitles"))
+        self.audio = AudioService(saved.get("audio"))
+        self.video = VideoService(saved.get("video"))
+        self._settings: SettingsDialog | None = None
 
         root = self._root = QVBoxLayout(self)
         root.setContentsMargins(18, 14, 18, 12)
@@ -216,6 +226,7 @@ class PlayerPage(QWidget):
             options.addWidget(tool)
             setattr(self, f"{name}_button", tool)
             setattr(self, f"{name}_menu", menu)
+        button("⚙ Settings", self.show_settings, options, "Subtitles, audio, video (S)")
         options.addStretch(1)
         self.shuffle_button = button("Shuffle", self._toggle_shuffle, options, checkable=True)
         self.repeat_button = button("Repeat: off", self._cycle_repeat, options)
@@ -277,6 +288,8 @@ class PlayerPage(QWidget):
             controller.mouse_action.connect(self._on_mouse_action)
             controller.set_volume(self.volume_slider.value())
             controller.set_speed(float(self.speed_combo.currentText().rstrip("×")))
+            for service in (self.subtitles, self.audio, self.video):
+                service.attach(controller)
             self.controller = controller
         except Exception as exc:
             self.status_label.setText("libmpv runtime unavailable")
@@ -368,7 +381,6 @@ class PlayerPage(QWidget):
         if self.controller is None:
             return
         self.current_file = item.path
-        self.pending_subtitle = None
         self.file_label.setText(item.name)
         self.file_label.setToolTip(str(item.path))
         self.position_label.setText("00:00:00")
@@ -377,6 +389,8 @@ class PlayerPage(QWidget):
         self._build_empty_track_menus()
         self._set_state("Loading")
         try:
+            self.subtitles.prepare(item.path)
+            self.video.clear_loop()
             self.controller.open(item.path)
             self._set_media_controls_enabled(True)
         except Exception as exc:
@@ -526,23 +540,103 @@ class PlayerPage(QWidget):
         except Exception as exc:
             self._show_error("Could not toggle mute", exc)
 
+    def _need_media(self) -> bool:
+        if self.controller is not None and self.controller.is_loaded:
+            return True
+        QMessageBox.information(self, "No media loaded", "Open a media file first.")
+        return False
+
+    def run(self, title: str, action, *args) -> None:
+        """Run a feature action and show a readable error if it fails."""
+        try:
+            action(*args)
+        except Exception as exc:
+            self._show_error(title, exc)
+
+    def _add_external(self, kind: str, title: str, file_filter: str) -> None:
+        if not self._need_media():
+            return
+        media = self.current_file
+        paths = QFileDialog.getOpenFileNames(self, title, str(media.parent), file_filter)[0]
+        errors = []
+        for path in paths:
+            if media != self.current_file:
+                return  # playback moved on while the dialog was open
+            try:
+                self.subtitles.add_file(media, path, kind)
+            except ValueError as exc:
+                errors.append(str(exc))
+        if errors:
+            QMessageBox.warning(self, title, "\n".join(errors))
+
     def open_external_subtitle(self) -> None:
-        if self.controller is None or self.current_file is None:
-            QMessageBox.information(self, "No media loaded", "Open a media file before adding subtitles.")
+        self.subtitles.off = False
+        self._add_external("sub", "Load subtitles", SUBTITLE_FILTER)
+
+    def open_external_audio(self) -> None:
+        self._add_external("audio", "Load audio track",
+                           "Audio (*.mp3 *.aac *.m4a *.flac *.wav *.opus *.ogg *.ac3 *.mka);;All files (*.*)")
+
+    def remove_external(self, kind: str) -> None:
+        """Remove the selected external track, or else the last one added."""
+        if not self._need_media():
             return
-        subtitle_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Load external subtitle",
-            str(self.current_file.parent),
-            SUBTITLE_FILTER,
-        )
-        if not subtitle_path:
+        tracks = [t for t in self.controller.tracks if t["type"] == kind and t.get("external")]
+        if not tracks:
+            QMessageBox.information(self, "Remove track", "No external track is loaded.")
             return
-        self.pending_subtitle = Path(subtitle_path).resolve()
-        if self.controller.is_loaded:
-            self._try_load_pending_subtitle()
+        track = next((t for t in tracks if t.get("selected")), tracks[-1])
+        self.run("Could not remove track", self.subtitles.remove_track, self.current_file, track)
+
+    def select_track(self, key: str, track_id: Any) -> None:
+        if self.controller is not None and self.current_file and track_id is not None:
+            self.subtitles.select(self.current_file, key, track_id)
+
+    # --- settings, frames, A-B loop, screenshots ---
+    def show_settings(self) -> None:
+        self._initialize_controller()
+        if self.controller is None:
+            return
+        if self._settings is None:
+            self._settings = SettingsDialog(self)
         else:
-            self.status_label.setText(f"Waiting to load subtitle: {self.pending_subtitle.name}")
+            self._settings.rebuild()
+        self._settings.show()
+        self._settings.raise_()
+
+    def remember_delay(self) -> None:
+        if self.current_file:
+            self.subtitles.remember_delay(self.current_file)
+
+    def shift_subtitles(self, seconds: float) -> None:
+        if self.controller is not None:
+            self.subtitles.shift(seconds)
+            self.remember_delay()
+            self.status_label.setText(f"Subtitle delay {self.subtitles.delay:+.1f} s")
+
+    def step_frame(self, backward: bool = False) -> None:
+        if self._need_media():
+            self.run("Frame step", self.video.frame, backward)
+
+    def mark_loop(self, index: int) -> None:
+        if self._need_media():
+            self.run("A-B loop", self.video.mark, index, self.controller.position)
+            self.status_label.setText("A-B loop: " + " → ".join(
+                "?" if t is None else format_time(t) for t in self.video.ab))
+
+    def clear_loop(self) -> None:
+        self.video.clear_loop()
+        self.status_label.setText("A-B loop cleared")
+
+    def take_screenshot(self) -> None:
+        if not self._need_media():
+            return
+        try:
+            target = self.video.screenshot(self.current_file, self.controller.position)
+            self.status_label.setText(f"Saved {target.name}")
+            self.status_label.setToolTip(str(target))
+        except Exception as exc:
+            self._show_error("Screenshot failed", exc)
 
     @staticmethod
     def _track_label(track: dict[str, Any]) -> str:
@@ -555,10 +649,12 @@ class PlayerPage(QWidget):
         parts = [f"{track_type} {track_id}"]
         if title:
             parts.append(title)
-        elif language:
+        if language:
             parts.append(language)
         if codec:
             parts.append(codec)
+        if track.get("demux-channel-count"):
+            parts.append(f"{track['demux-channel-count']} ch")
         if external:
             parts.append("external")
         if track.get("selected"):
@@ -611,30 +707,10 @@ class PlayerPage(QWidget):
         menu.addAction(action)
 
     def _select_audio_track(self, track_id: Any) -> None:
-        if self.controller is not None and track_id is not None:
-            try:
-                self.controller.set_audio_track(track_id)
-            except Exception as exc:
-                self._show_error("Could not select audio track", exc)
+        self.select_track("aid", track_id)
 
     def _select_subtitle_track(self, track_id: Any) -> None:
-        if self.controller is not None:
-            try:
-                self.controller.set_subtitle_track(track_id)
-            except Exception as exc:
-                self._show_error("Could not select subtitle track", exc)
-
-    def _try_load_pending_subtitle(self) -> None:
-        if self.controller is None or self.pending_subtitle is None or not self.controller.is_loaded:
-            return
-        path = self.pending_subtitle
-        try:
-            self.controller.add_subtitle(path)
-            self.pending_subtitle = None
-            self.status_label.setText(f"Loaded subtitle: {path.name}")
-        except Exception as exc:
-            self.pending_subtitle = None
-            self._show_error("Could not load subtitle", exc)
+        self.select_track("sid", track_id)
 
     def _on_file_started(self) -> None:
         self._set_state("Loading")
@@ -642,7 +718,9 @@ class PlayerPage(QWidget):
     def _on_file_loaded(self) -> None:
         self._set_state("Paused" if self.controller.is_paused else "Playing")
         self._set_media_controls_enabled(True)
-        self._try_load_pending_subtitle()
+        errors = self.subtitles.restore(self.current_file)
+        if errors:
+            self.status_label.setToolTip("\n".join(errors))
 
     def _on_file_ended(self) -> None:
         self._set_state("Ended")
@@ -745,6 +823,14 @@ class PlayerPage(QWidget):
         menu.addMenu(self.audio_menu).setEnabled(self.audio_button.isEnabled())
         menu.addMenu(self.subtitle_menu).setEnabled(self.subtitle_button.isEnabled())
         menu.addSeparator()
+        video = menu.addMenu("Video")
+        add(video, "Screenshot (C)", self.take_screenshot)
+        add(video, "Next frame (.)", self.step_frame)
+        add(video, "Previous frame (,)", lambda: self.step_frame(True))
+        add(video, "Set loop A ([)", lambda: self.mark_loop(0))
+        add(video, "Set loop B (])", lambda: self.mark_loop(1))
+        add(video, "Clear loop (\\)", self.clear_loop)
+        add(menu, "Settings… (S)", self.show_settings)
         add(menu, "Fullscreen", self.fullscreen_requested.emit, self.window().isFullScreen())
         add(menu, "Open media…", self.open_media_dialog)
         add(menu, "Show playlist", self.playlist_button.toggle, self.playlist_button.isChecked())
@@ -767,6 +853,15 @@ class PlayerPage(QWidget):
             ("F", self.fullscreen_requested.emit),
             ("Escape", self.exit_fullscreen_requested.emit),
             ("N", self.play_next),
+            ("S", self.show_settings),
+            ("C", self.take_screenshot),
+            (".", self.step_frame),
+            (",", lambda: self.step_frame(True)),
+            ("[", lambda: self.mark_loop(0)),
+            ("]", lambda: self.mark_loop(1)),
+            ("\\", self.clear_loop),
+            ("Z", lambda: self.shift_subtitles(-0.1)),
+            ("X", lambda: self.shift_subtitles(0.1)),
             ("P", self.play_previous),
         ]
         self._shortcuts: list[QShortcut] = []
@@ -800,6 +895,14 @@ class PlayerPage(QWidget):
 
     def shutdown(self) -> None:
         self._shut_down = True
+        try:
+            save_settings(self._settings_file, {
+                "subtitles": self.subtitles.state, "audio": self.audio.state,
+                "video": self.video.state})
+        except OSError:
+            pass
+        if self._settings is not None:
+            self._settings.close()
         if self._probe is not None:
             self._probe.blockSignals(True)
             self._probe.kill()
