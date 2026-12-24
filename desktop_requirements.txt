@@ -1,0 +1,4 @@
+# Desktop-only dependencies. The existing requirements.txt remains unchanged
+# so the legacy Flask editor setup is not affected.
+PySide6>=6.8,<7
+mpv==1.0.8
