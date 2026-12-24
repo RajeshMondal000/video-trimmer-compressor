@@ -181,7 +181,7 @@ def merge_upload():
         return jsonify({"error":"No files"}), 400
     saved = []
     for f in files:
-        name = f.filename or f"merge_{datetime.now().strftime('%H%M%S%f')}.mp4"
+        name = os.path.basename(f.filename or '') or f"merge_{datetime.now().strftime('%H%M%S%f')}.mp4"
         dst = os.path.join(UPLOAD_FOLDER, name)
         f.save(dst)
         saved.append({"filename": name})
@@ -245,7 +245,7 @@ def merge_start():
             list_path = os.path.join(UPLOAD_FOLDER, f"concat_{job_id}.txt")
             with open(list_path, 'w', encoding='utf-8') as lf:
                 for fn in files:
-                    lf.write(f"file '{os.path.abspath(os.path.join(UPLOAD_FOLDER, fn))}'\n")
+                    lf.write(f"file '{os.path.abspath(os.path.join(UPLOAD_FOLDER, os.path.basename(fn)))}'\n")
 
             # Output name
             out_name = f"merged_{job_id}.{container}"
@@ -281,7 +281,7 @@ def merge_start():
                 total_dur = 0.0
                 try:
                     for fn in files:
-                        p = os.path.join(UPLOAD_FOLDER, fn)
+                        p = os.path.join(UPLOAD_FOLDER, os.path.basename(fn))
                         out = subprocess.check_output([ffprobe_bin, '-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1', p]).decode().strip()
                         total_dur += float(out)
                 except Exception:
@@ -360,7 +360,7 @@ def merge_start():
                 total_dur = 0.0
                 try:
                     for fn in files:
-                        p = os.path.join(UPLOAD_FOLDER, fn)
+                        p = os.path.join(UPLOAD_FOLDER, os.path.basename(fn))
                         out = subprocess.check_output([ffprobe_bin, '-v','error','-show_entries','format=duration','-of','default=noprint_wrappers=1:nokey=1', p]).decode().strip()
                         total_dur += float(out)
                 except Exception:
@@ -422,7 +422,7 @@ def merge_start_clips():
             clip_infos = []
             total_dur = 0.0
             for c in clips:
-                path = os.path.join(UPLOAD_FOLDER, c.get('filename',''))
+                path = os.path.join(UPLOAD_FOLDER, os.path.basename(c.get('filename','')))
                 if not os.path.exists(path):
                     continue
                 dur = _probe_duration(ffprobe_bin, path)
@@ -430,7 +430,7 @@ def merge_start_clips():
                 clip_infos.append({"path": path, "filename": c.get('filename',''), "duration": dur, "cuts": c.get('cuts') or [], "mode": c.get('selection_mode','cut')})
 
             # Determine target aspect ratio from first clip and target resolution from highest-resolution clip
-            first_path = os.path.join(UPLOAD_FOLDER, clips[0].get('filename',''))
+            first_path = os.path.join(UPLOAD_FOLDER, os.path.basename(clips[0].get('filename','')))
             first_w, first_h = _probe_dimensions(ffprobe_bin, first_path) if os.path.exists(first_path) else (1920, 1080)
             target_ar = float(first_w) / float(max(1, first_h))
             _log_progress(progress, f"Target aspect ratio from first video ({clips[0].get('filename','')}): {first_w}x{first_h} (AR={target_ar:.4f})")
@@ -439,7 +439,7 @@ def merge_start_clips():
             max_h = first_h
             max_area = first_w * first_h
             for c in clips:
-                p = os.path.join(UPLOAD_FOLDER, c.get('filename',''))
+                p = os.path.join(UPLOAD_FOLDER, os.path.basename(c.get('filename','')))
                 if not os.path.exists(p):
                     continue
                 w, h = _probe_dimensions(ffprobe_bin, p)
@@ -1116,7 +1116,7 @@ def batch_start():
     batch_id = datetime.now().strftime("batch_%Y%m%d%H%M%S")
     jobs = []
     for fname in files:
-        input_path = os.path.join(UPLOAD_FOLDER, fname)
+        input_path = os.path.join(UPLOAD_FOLDER, os.path.basename(fname))
         if not os.path.exists(input_path):
             continue
         duration = _probe_duration(ffprobe_bin, input_path)
@@ -1310,7 +1310,7 @@ def batch_cancel():
 def download():
     filename = request.args.get("file")
     if filename:
-        file_path = os.path.join(UPLOAD_FOLDER, filename)
+        file_path = os.path.join(UPLOAD_FOLDER, os.path.basename(filename))
         if os.path.exists(file_path):
             return send_file(file_path, as_attachment=True)
     return "File not found", 404
@@ -1318,6 +1318,86 @@ def download():
 def render_index(**kwargs):
     # Add cache-busting version param for static assets per render
     return render_template("index.html", v=datetime.now().strftime("%Y%m%d%H%M%S"), **kwargs)
+
+def render_loaded_video(input_path, ffprobe_bin):
+    """Render the editor for a video already inside UPLOAD_FOLDER."""
+    # Get video duration
+    try:
+        duration = float(subprocess.check_output([
+            ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1", input_path
+        ]).decode().strip())
+    except FileNotFoundError:
+        return render_index(video_filename=None, error="FFmpeg is not installed. Please install FFmpeg to use this application.")
+    except Exception as e:
+        return render_index(video_filename=None, error=f"Error reading video file: {str(e)}")
+    # File size
+    try:
+        file_size_bytes = os.path.getsize(input_path)
+    except Exception:
+        file_size_bytes = 0
+    # Try to read average bitrate (bps) from container; fallback to size/duration
+    bitrate_kbps = 0
+    try:
+        ff_bitrate = subprocess.check_output([
+            ffprobe_bin, "-v", "error", "-show_entries", "format=bit_rate",
+            "-of", "default=noprint_wrappers=1:nokey=1", input_path
+        ]).decode().strip()
+        if ff_bitrate and ff_bitrate.isdigit():
+            bitrate_kbps = int(int(ff_bitrate) / 1000)
+    except Exception:
+        bitrate_kbps = 0
+    if bitrate_kbps <= 0 and duration > 0:
+        try:
+            bitrate_kbps = int((file_size_bytes * 8) / 1000 / duration)
+        except Exception:
+            bitrate_kbps = 0
+
+    # Detect source codecs for auto-pick copy and UI defaults
+    def _probe_codec(select_stream):
+        try:
+            out = subprocess.check_output([
+                ffprobe_bin, "-v", "error", "-select_streams", select_stream,
+                "-show_entries", "stream=codec_name",
+                "-of", "default=noprint_wrappers=1:nokey=1", input_path
+            ]).decode().strip().lower()
+            return out
+        except Exception:
+            return ""
+    src_vcodec = _probe_codec("v:0")
+    src_acodec = _probe_codec("a:0")
+    # Normalize to our UI keys when possible
+    vmap = {
+        "h264": "h264", "avc1": "h264",
+        "hevc": "hevc", "h265": "hevc", "hev1": "hevc",
+        "vp8": "vp8", "vp9": "vp9", "av1": "av1",
+        "prores": "prores", "apcn": "prores", "apch": "prores", "apco": "prores", "apcs": "prores",
+        "dnxhd": "dnxhd", "dnxhr": "dnxhd"
+    }
+    amap = {
+        "aac": "aac", "mp4a": "aac",
+        "mp3": "mp3", "mp2": "mp3",
+        "opus": "opus", "vorbis": "vorbis", "flac": "flac"
+    }
+    src_vkey = vmap.get(src_vcodec, "h264")
+    src_akey = amap.get(src_acodec, "aac")
+    src_container = "mp4"  # We save uploads as mp4 container internally
+    # Probe rotation degrees
+    try:
+        src_rotation = _probe_rotation(ffprobe_bin, input_path)
+    except Exception:
+        src_rotation = 0
+
+    return render_index(
+        video_filename=os.path.basename(input_path),
+        duration=duration,
+        file_size_bytes=file_size_bytes,
+        bitrate_kbps=bitrate_kbps,
+        src_vcodec=src_vkey,
+        src_acodec=src_akey,
+        src_container=src_container,
+        src_rotation=src_rotation
+    )
 
 @app.route("/", methods=["GET", "POST"])
 def index():
@@ -1336,87 +1416,11 @@ def index():
             input_path = os.path.join(UPLOAD_FOLDER, f"input_{timestamp}.mp4")
             file.save(input_path)
 
-            # Get video duration
-            try:
-                duration = float(subprocess.check_output([
-                    ffprobe_bin, "-v", "error", "-show_entries", "format=duration",
-                    "-of", "default=noprint_wrappers=1:nokey=1", input_path
-                ]).decode().strip())
-            except FileNotFoundError:
-                return render_index(video_filename=None, error="FFmpeg is not installed. Please install FFmpeg to use this application.")
-            except Exception as e:
-                return render_index(video_filename=None, error=f"Error reading video file: {str(e)}")
-            # File size
-            try:
-                file_size_bytes = os.path.getsize(input_path)
-            except Exception:
-                file_size_bytes = 0
-            # Try to read average bitrate (bps) from container; fallback to size/duration
-            bitrate_kbps = 0
-            try:
-                ff_bitrate = subprocess.check_output([
-                    ffprobe_bin, "-v", "error", "-show_entries", "format=bit_rate",
-                    "-of", "default=noprint_wrappers=1:nokey=1", input_path
-                ]).decode().strip()
-                if ff_bitrate and ff_bitrate.isdigit():
-                    bitrate_kbps = int(int(ff_bitrate) / 1000)
-            except Exception:
-                bitrate_kbps = 0
-            if bitrate_kbps <= 0 and duration > 0:
-                try:
-                    bitrate_kbps = int((file_size_bytes * 8) / 1000 / duration)
-                except Exception:
-                    bitrate_kbps = 0
-
-            # Detect source codecs for auto-pick copy and UI defaults
-            def _probe_codec(select_stream):
-                try:
-                    out = subprocess.check_output([
-                        ffprobe_bin, "-v", "error", "-select_streams", select_stream,
-                        "-show_entries", "stream=codec_name",
-                        "-of", "default=noprint_wrappers=1:nokey=1", input_path
-                    ]).decode().strip().lower()
-                    return out
-                except Exception:
-                    return ""
-            src_vcodec = _probe_codec("v:0")
-            src_acodec = _probe_codec("a:0")
-            # Normalize to our UI keys when possible
-            vmap = {
-                "h264": "h264", "avc1": "h264",
-                "hevc": "hevc", "h265": "hevc", "hev1": "hevc",
-                "vp8": "vp8", "vp9": "vp9", "av1": "av1",
-                "prores": "prores", "apcn": "prores", "apch": "prores", "apco": "prores", "apcs": "prores",
-                "dnxhd": "dnxhd", "dnxhr": "dnxhd"
-            }
-            amap = {
-                "aac": "aac", "mp4a": "aac",
-                "mp3": "mp3", "mp2": "mp3",
-                "opus": "opus", "vorbis": "vorbis", "flac": "flac"
-            }
-            src_vkey = vmap.get(src_vcodec, "h264")
-            src_akey = amap.get(src_acodec, "aac")
-            src_container = "mp4"  # We save uploads as mp4 container internally
-            # Probe rotation degrees
-            try:
-                src_rotation = _probe_rotation(ffprobe_bin, input_path)
-            except Exception:
-                src_rotation = 0
-
-            return render_index(
-                video_filename=os.path.basename(input_path),
-                duration=duration,
-                file_size_bytes=file_size_bytes,
-                bitrate_kbps=bitrate_kbps,
-                src_vcodec=src_vkey,
-                src_acodec=src_akey,
-                src_container=src_container,
-                src_rotation=src_rotation
-            )
+            return render_loaded_video(input_path, ffprobe_bin)
 
         elif "existing_file" in request.form:
             filename = request.form["existing_file"]
-            input_path = os.path.join(UPLOAD_FOLDER, filename)
+            input_path = os.path.join(UPLOAD_FOLDER, os.path.basename(filename))
             
             # Validate file exists
             if not os.path.exists(input_path):

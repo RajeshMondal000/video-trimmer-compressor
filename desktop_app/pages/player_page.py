@@ -139,9 +139,9 @@ class PlayerPage(QWidget):
         self.playlist_button.setChecked(True)
         header.addWidget(self.playlist_button)
 
-        self.edit_button = QPushButton("Edit Video ↗")
+        self.edit_button = QPushButton("Edit Current Video ↗")
         self.edit_button.setObjectName("secondaryButton")
-        self.edit_button.setToolTip("Open the Editor destination (desktop integration is a later stage)")
+        self.edit_button.setToolTip("Trim, cut or compress the video that is playing")
         self.edit_button.clicked.connect(self.editor_requested.emit)
         header.addWidget(self.edit_button)
         self.header = QWidget()

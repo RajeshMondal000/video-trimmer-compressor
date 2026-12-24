@@ -2,3 +2,5 @@
 # so the legacy Flask editor setup is not affected.
 PySide6>=6.8,<7
 mpv==1.0.8
+
+Flask>=3.0

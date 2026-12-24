@@ -4,7 +4,7 @@ from __future__ import annotations
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox, QStackedWidget
 
-from desktop_app.pages.editor_placeholder_page import EditorPlaceholderPage
+from desktop_app.pages.editor_page import EditorPage
 from desktop_app.pages.home_page import HomePage
 from desktop_app.pages.player_page import PlayerPage
 from desktop_app.styles import stylesheet
@@ -22,7 +22,7 @@ class MainWindow(QMainWindow):
 
         self.home_page = HomePage(self)
         self.player_page = PlayerPage(self)
-        self.editor_page = EditorPlaceholderPage(self)
+        self.editor_page = EditorPage(self)
         self.stack.addWidget(self.home_page)
         self.stack.addWidget(self.player_page)
         self.stack.addWidget(self.editor_page)
@@ -30,7 +30,8 @@ class MainWindow(QMainWindow):
         self.home_page.open_player_requested.connect(self.show_player)
         self.home_page.open_editor_requested.connect(self.show_editor)
         self.player_page.home_requested.connect(self.show_home)
-        self.player_page.editor_requested.connect(self.show_editor)
+        self.player_page.editor_requested.connect(self.edit_current)
+        self.editor_page.open_in_player.connect(self.open_paths_from_editor)
         self.player_page.fullscreen_requested.connect(self.toggle_fullscreen)
         self.player_page.exit_fullscreen_requested.connect(lambda: self.set_fullscreen(False))
         self.editor_page.home_requested.connect(self.show_home)
@@ -117,7 +118,16 @@ class MainWindow(QMainWindow):
     def show_editor(self) -> None:
         self._leave_player()
         self.stack.setCurrentWidget(self.editor_page)
-        self.statusBar().showMessage("Video Editor integration is scheduled for a later phase", 5000)
+        self.editor_page.activate()
+
+    def edit_current(self) -> None:
+        current = self.player_page.current_file
+        self.show_editor()  # pauses the player; its position and playlist are kept
+        if current:
+            self.editor_page.load_file(current)
+
+    def open_paths_from_editor(self, path: str) -> None:
+        self.open_paths([path])
 
     def _leave_player(self) -> None:
         self.set_fullscreen(False)
@@ -163,11 +173,12 @@ class MainWindow(QMainWindow):
             "Video Trimmer & Compressor Desktop Preview\n"
             "Video player with playlist\n\n"
             "Local-first media playback powered by libmpv.\n"
-            "The existing video editor will be integrated in a later stage.",
+            "Includes the FFmpeg-based video editor.",
         )
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self.set_fullscreen(False)
         self.player_page.preferences.set("geometry", self.saveGeometry())
         self.player_page.shutdown()
+        self.editor_page.shutdown()
         event.accept()
