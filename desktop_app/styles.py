@@ -1,4 +1,5 @@
-"""Shared dark theme for the desktop application."""
+"""Shared themes for the desktop application."""
+import re
 
 APP_STYLESHEET = r"""
 QMainWindow, QWidget {
@@ -87,3 +88,21 @@ QListWidget::item:selected { background: #26364c; }
 QFrame#videoSurface[fullscreen="true"] { border: none; border-radius: 0; background: #000000; }
 QStatusBar { background: #141a23; color: #93a0b1; border-top: 1px solid #263244; }
 """
+
+_LIGHT = {
+    "#10141b": "#f4f6fa", "#e9edf4": "#1b2430", "#141a23": "#ffffff", "#dce4ef": "#1b2430",
+    "#263244": "#d3dae6", "#27364a": "#dbe7f8", "#1a2330": "#ffffff", "#344256": "#c3cddd",
+    "#202a38": "#ffffff", "#35445a": "#c3cddd", "#2a394d": "#e6eefb", "#172231": "#d5e2f5",
+    "#697587": "#9aa5b5", "#1a202a": "#eceff4", "#1a222e": "#ffffff", "#f5f7fb": "#101722",
+    "#f2f5fa": "#101722", "#e8edf5": "#1b2430", "#91a0b3": "#5a687c", "#e6edf6": "#1b2430",
+    "#c7d1df": "#3b485b", "#171f2b": "#ffffff", "#2b394b": "#d3dae6", "#1b2d45": "#e3eefc",
+    "#303d4f": "#ccd5e3", "#1b2431": "#ffffff", "#26364c": "#dbe7f8", "#93a0b1": "#5a687c",
+}
+
+
+def stylesheet(theme: str) -> str:
+    if theme != "light":
+        return APP_STYLESHEET
+    text = re.sub("#[0-9a-f]{6}", lambda m: _LIGHT.get(m[0], m[0]), APP_STYLESHEET)
+    # Selected menu rows and checked buttons need white text on blue.
+    return text + "QMenu::item:selected, QPushButton:checked { color: #ffffff; }"

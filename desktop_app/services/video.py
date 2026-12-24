@@ -23,19 +23,19 @@ class VideoService(Service):
 
     def apply(self) -> None:
         for name in (*IMAGE, "sharpen", "deinterlace"):
-            self._set(name, self.state[name])
+            self._set_changed(name, self.state[name])
         g = self.geometry
-        self._set("video-aspect-override", g["aspect"])
-        self._set("video-zoom", g["zoom"])
-        self._set("video-rotate", g["rotate"])
+        self._set_changed("video-aspect-override", g["aspect"])
+        self._set_changed("video-zoom", g["zoom"])
+        self._set_changed("video-rotate", g["rotate"])
         filters = []
         if CROPS.get(g["crop"]):
             w, h = CROPS[g["crop"]]
             filters.append(f"lavfi=[crop=min(iw\\,ih*{w}/{h}):min(ih\\,iw*{h}/{w})]")
         filters += [name for name in ("hflip", "vflip") if g[name]]
         # Software filters need frames copied back from the hardware decoder.
-        self._set("hwdec", "auto-copy" if filters else "auto")
-        self._set("vf", ",".join(filters))
+        self._set_changed("hwdec", "auto-copy" if filters else "auto")
+        self._set_changed("vf", ",".join(filters))
 
     def set(self, key: str, value) -> None:
         (self.geometry if key in self.geometry else self.state)[key] = value

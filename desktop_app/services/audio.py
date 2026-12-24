@@ -54,10 +54,10 @@ class AudioService(Service):
         names = [name for name, _ in self.devices()]
         device = self.state["audio-device"]
         # A disconnected device falls back without forgetting the preference.
-        self._set("audio-device", device if device in names else "auto")
+        self._set_changed("audio-device", device if device in names else "auto")
         for name in ("audio-channels", "replaygain", "audio-pitch-correction"):
-            self._set(name, self.state[name])
-        self._set("af", self.filter_chain())
+            self._set_changed(name, self.state[name])
+        self._set_changed("af", self.filter_chain())
 
     def set(self, key: str, value) -> None:
         self.state[key] = value
@@ -66,13 +66,13 @@ class AudioService(Service):
     def set_gain(self, band: int, gain: int) -> None:
         self.state["gains"][band] = max(-12, min(12, gain))
         self.state["preset"] = "Custom"
-        self._set("af", self.filter_chain())
+        self._set_changed("af", self.filter_chain())
 
     def set_preset(self, name: str) -> None:
         if name in PRESETS:
             self.state["gains"] = list(PRESETS[name])
         self.state["preset"] = name
-        self._set("af", self.filter_chain())
+        self._set_changed("af", self.filter_chain())
 
     def shift(self, seconds: float) -> None:
         self.set_delay(self.delay + seconds)

@@ -20,9 +20,11 @@ class Service:
                                       (type(default) is float and type(value) is int)):
                 self.state[key] = value
         self.unsupported: set[str] = set()
+        self._applied: dict[str, object] = {}
 
     def attach(self, backend) -> None:
         self.backend = backend
+        self._applied.clear()
         self.apply()
 
     def _set(self, name: str, value) -> bool:
@@ -36,6 +38,11 @@ class Service:
         except Exception:
             self.unsupported.add(name)
             return False
+
+    def _set_changed(self, name: str, value) -> None:
+        if name not in self._applied or self._applied[name] != value:
+            if self._set(name, value):
+                self._applied[name] = value
 
     def apply(self) -> None:
         raise NotImplementedError

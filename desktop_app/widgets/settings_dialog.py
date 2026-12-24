@@ -249,6 +249,8 @@ class SettingsDialog(QDialog):
         self._update_info()
 
     def _update_info(self):
+        if not self.isVisible() and self._info_label.text():
+            return  # no polling while the window is closed
         if self.page.controller is None or self.page.current_file is None:
             self._info_label.setText("No media loaded.")
             return

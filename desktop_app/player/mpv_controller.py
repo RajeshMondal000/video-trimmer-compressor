@@ -219,11 +219,13 @@ class LibMPVController(QObject):
         self.duration_changed.emit(0.0)
         self._update_tracks()
 
-    def seek(self, seconds: float, relative: bool = False) -> None:
+    def seek(self, seconds: float, relative: bool = False, exact: bool = False) -> None:
         if not self._loaded:
             return
         target = float(seconds) if relative else max(0.0, float(seconds))
-        self._run(lambda player: player.seek(target, "relative" if relative else "absolute"))
+        mode = "relative" if relative else "absolute"
+        extra = ("exact",) if exact else ()
+        self._run(lambda player: player.seek(target, mode, *extra))
 
     def set_speed(self, speed: float) -> None:
         value = max(0.1, min(4.0, float(speed)))
@@ -235,18 +237,6 @@ class LibMPVController(QObject):
 
     def set_muted(self, muted: bool) -> None:
         self._run(lambda player: setattr(player, "mute", bool(muted)))
-
-    def set_audio_track(self, track_id: int | str) -> None:
-        self._run(lambda player: setattr(player, "aid", track_id))
-
-    def set_subtitle_track(self, track_id: int | str) -> None:
-        self._run(lambda player: setattr(player, "sid", track_id))
-
-    def add_subtitle(self, subtitle_path: str | Path) -> None:
-        path = Path(subtitle_path).expanduser().resolve()
-        if not path.is_file():
-            raise FileNotFoundError(f"Subtitle file does not exist: {path}")
-        self._run(lambda player: player.sub_add(str(path), flags="select"))
 
     # --- generic access for the feature services ---
     def set_property(self, name: str, value: Any) -> None:

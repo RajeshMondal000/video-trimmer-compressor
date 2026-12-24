@@ -1,14 +1,13 @@
 """Main desktop window and application navigation."""
 from __future__ import annotations
 
-from pathlib import Path
-
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import QMainWindow, QMessageBox, QStackedWidget
+from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox, QStackedWidget
 
 from desktop_app.pages.editor_placeholder_page import EditorPlaceholderPage
 from desktop_app.pages.home_page import HomePage
 from desktop_app.pages.player_page import PlayerPage
+from desktop_app.styles import stylesheet
 
 
 class MainWindow(QMainWindow):
@@ -39,6 +38,19 @@ class MainWindow(QMainWindow):
 
         self._was_maximized = False
         self._create_menus()
+        tools = self.menuBar().addMenu("&Library")
+        for text, key, slot in (("Open library", "Ctrl+L", self.player_page.show_library),
+                                ("Preferences…", "Ctrl+,", self.player_page.show_preferences)):
+            action = QAction(text, self)
+            action.setShortcut(QKeySequence(key))
+            action.triggered.connect(lambda _=False, run=slot: (self.show_player(), run()))
+            tools.addAction(action)
+            self.addAction(action)
+        self.player_page.preferences_changed.connect(self.apply_theme)
+        self.apply_theme()
+        geometry = self.player_page.preferences.blob("geometry")
+        if geometry:
+            self.restoreGeometry(geometry)
         self.statusBar().showMessage("Ready")
         self.show_home()
 
@@ -87,6 +99,10 @@ class MainWindow(QMainWindow):
         about_action = QAction("About", self)
         about_action.triggered.connect(self.show_about)
         help_menu.addAction(about_action)
+
+    def apply_theme(self) -> None:
+        QApplication.instance().setStyleSheet(
+            stylesheet(self.player_page.preferences.get("theme")))
 
     def show_home(self) -> None:
         self._leave_player()
@@ -151,5 +167,7 @@ class MainWindow(QMainWindow):
         )
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        self.set_fullscreen(False)
+        self.player_page.preferences.set("geometry", self.saveGeometry())
         self.player_page.shutdown()
         event.accept()
