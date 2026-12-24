@@ -42,9 +42,9 @@ class PlayerPage(QWidget):
         self.current_file: Path | None = None
         self.pending_subtitle: Path | None = None
         self._engine_start_attempted = False
+        self._shut_down = False
         self._is_seeking = False
         self._muted = False
-        self._last_track_signature: tuple[Any, ...] | None = None
 
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 17, 22, 16)
@@ -189,10 +189,6 @@ class PlayerPage(QWidget):
         self._build_empty_track_menus()
         self._install_shortcuts()
 
-        self._state_timer = QTimer(self)
-        self._state_timer.setInterval(200)
-        self._state_timer.timeout.connect(self.refresh_state)
-
         self.setAcceptDrops(True)
 
     def activate(self) -> None:
@@ -203,15 +199,23 @@ class PlayerPage(QWidget):
         QTimer.singleShot(0, self._initialize_controller)
 
     def _initialize_controller(self) -> None:
+        if self.controller is not None or self._shut_down:
+            return
+        self._engine_start_attempted = True
         try:
-            native_id = int(self.video_surface.winId())
-            self.controller = LibMPVController(native_id, self)
-            self.controller.file_loaded.connect(self._on_file_loaded)
-            self.controller.file_started.connect(self._on_file_started)
-            self.controller.file_ended.connect(self._on_file_ended)
-            self.controller.set_volume(self.volume_slider.value())
-            self._state_timer.start()
-            self._set_media_controls_enabled(False)
+            controller = LibMPVController(int(self.video_surface.winId()), self)
+            controller.file_started.connect(self._on_file_started)
+            controller.file_loaded.connect(self._on_file_loaded)
+            controller.file_ended.connect(self._on_file_ended)
+            controller.playback_error.connect(self._on_playback_error)
+            controller.position_changed.connect(self._on_position)
+            controller.duration_changed.connect(self._on_duration)
+            controller.paused_changed.connect(self._on_paused)
+            controller.muted_changed.connect(self._on_muted)
+            controller.tracks_changed.connect(self._refresh_track_menus)
+            controller.hwdec_changed.connect(self._on_hwdec)
+            controller.set_volume(self.volume_slider.value())
+            self.controller = controller
             self.status_label.setText("libmpv ready · open a local media file")
         except Exception as exc:
             self.status_label.setText("libmpv runtime unavailable")
@@ -219,7 +223,7 @@ class PlayerPage(QWidget):
                 self,
                 "Could not initialize libmpv",
                 f"The desktop player opened, but libmpv could not initialize.\n\n{exc}\n\n"
-                "Check MPV_HOME and the native DLL files. See DESKTOP_STAGE_1A.md.",
+                "Check MPV_HOME and the native DLL files.",
             )
 
     def _set_media_controls_enabled(self, enabled: bool) -> None:
@@ -238,25 +242,24 @@ class PlayerPage(QWidget):
             self.load_media(file_path)
 
     def load_media(self, file_path: str | Path) -> None:
+        self._initialize_controller()  # no-op when the engine already exists
         if self.controller is None:
-            self.activate()
-            QMessageBox.information(self, "Player starting", "The playback engine is initializing. Please try opening the file again in a moment.")
             return
         path = Path(file_path).expanduser().resolve()
         if not path.is_file():
             QMessageBox.warning(self, "File not found", f"The selected media file does not exist:\n{path}")
             return
         try:
-            self.controller.open_file(path)
+            self.controller.open(path)
             self.current_file = path
             self.pending_subtitle = None
             self.file_label.setText(path.name)
             self.file_label.setToolTip(str(path))
             self.status_label.setText("Opening media…")
+            self.play_button.setText("Ⅱ  Pause")
             self.position_label.setText("00:00:00")
             self.duration_label.setText("00:00:00")
             self.seek_slider.setValue(0)
-            self._last_track_signature = None
             self._build_empty_track_menus()
             self._set_media_controls_enabled(True)
         except Exception as exc:
@@ -277,13 +280,14 @@ class PlayerPage(QWidget):
         try:
             self.controller.stop()
             self.play_button.setText("▶  Play")
+            self.status_label.setText("Stopped")
         except Exception as exc:
             self._show_error("Stop failed", exc)
 
     def _seek_relative(self, seconds: float) -> None:
         if self.controller is not None:
             try:
-                self.controller.seek_relative(seconds)
+                self.controller.seek(seconds, relative=True)
             except Exception as exc:
                 self._show_error("Seek failed", exc)
 
@@ -291,7 +295,7 @@ class PlayerPage(QWidget):
         self._is_seeking = True
 
     def _preview_seek(self, value: int) -> None:
-        duration = self.controller.get_duration() if self.controller else 0.0
+        duration = self.controller.duration if self.controller else 0.0
         target = duration * value / 10000.0
         self.position_label.setText(self._format_time(target))
 
@@ -299,10 +303,10 @@ class PlayerPage(QWidget):
         self._is_seeking = False
         if self.controller is None:
             return
-        duration = self.controller.get_duration()
+        duration = self.controller.duration
         target = duration * self.seek_slider.value() / 10000.0
         try:
-            self.controller.seek_absolute(target)
+            self.controller.seek(target)
         except Exception as exc:
             self._show_error("Seek failed", exc)
 
@@ -326,9 +330,8 @@ class PlayerPage(QWidget):
         if self.controller is None:
             return
         try:
-            self._muted = not self._muted
-            self.controller.set_muted(self._muted)
-            self.mute_button.setText("Unmute" if self._muted else "Mute")
+            self.controller.set_muted(not self._muted)
+            self._on_muted(not self._muted)
         except Exception as exc:
             self._show_error("Could not toggle mute", exc)
 
@@ -345,7 +348,7 @@ class PlayerPage(QWidget):
         if not subtitle_path:
             return
         self.pending_subtitle = Path(subtitle_path).resolve()
-        if self.controller.is_file_loaded():
+        if self.controller.is_loaded:
             self._try_load_pending_subtitle()
         else:
             self.status_label.setText(f"Waiting to load subtitle: {self.pending_subtitle.name}")
@@ -382,65 +385,39 @@ class PlayerPage(QWidget):
         external = self.subtitle_menu.addAction("Load external subtitle…")
         external.triggered.connect(self.open_external_subtitle)
 
-    def _refresh_track_menus(self) -> None:
-        if self.controller is None:
+    def _refresh_track_menus(self, tracks: list[dict[str, Any]]) -> None:
+        self._build_empty_track_menus()
+        if not tracks:
             return
-        try:
-            tracks = self.controller.get_tracks()
-            signature = tuple(
-                (
-                    item.get("id"), item.get("type"), item.get("title"), item.get("lang"),
-                    item.get("codec"), item.get("selected"), item.get("external"),
-                )
-                for item in tracks if isinstance(item, dict)
-            )
-            if signature == self._last_track_signature:
-                return
-            self._last_track_signature = signature
 
-            self.audio_menu.clear()
-            audio_tracks = [t for t in tracks if isinstance(t, dict) and t.get("type") == "audio"]
-            if not audio_tracks:
-                no_audio = self.audio_menu.addAction("No audio tracks")
-                no_audio.setEnabled(False)
-            else:
-                for track in audio_tracks:
-                    action = QAction(self._track_label(track), self.audio_menu)
-                    action.setCheckable(True)
-                    action.setChecked(bool(track.get("selected")))
-                    action.triggered.connect(
-                        lambda checked=False, track_id=track.get("id"): self._select_audio_track(track_id)
-                    )
-                    self.audio_menu.addAction(action)
+        self.audio_menu.clear()
+        audio = [t for t in tracks if t.get("type") == "audio"]
+        for track in audio:
+            self._add_track_action(self.audio_menu, track, self._select_audio_track)
+        if not audio:
+            self.audio_menu.addAction("No audio tracks").setEnabled(False)
 
-            self.subtitle_menu.clear()
-            off = QAction("Subtitles off", self.subtitle_menu)
-            off.setCheckable(True)
-            try:
-                off.setChecked(str(self.controller.raw.sid) == "no")
-            except Exception:
-                pass
-            off.triggered.connect(lambda: self._select_subtitle_track("no"))
-            self.subtitle_menu.addAction(off)
-
-            subtitle_tracks = [t for t in tracks if isinstance(t, dict) and t.get("type") == "sub"]
-            if subtitle_tracks:
-                self.subtitle_menu.addSeparator()
-                for track in subtitle_tracks:
-                    action = QAction(self._track_label(track), self.subtitle_menu)
-                    action.setCheckable(True)
-                    action.setChecked(bool(track.get("selected")))
-                    action.triggered.connect(
-                        lambda checked=False, track_id=track.get("id"): self._select_subtitle_track(track_id)
-                    )
-                    self.subtitle_menu.addAction(action)
-
+        self.subtitle_menu.clear()
+        subtitles = [t for t in tracks if t.get("type") == "sub"]
+        off = QAction("Subtitles off", self.subtitle_menu)
+        off.setCheckable(True)
+        off.setChecked(not any(t.get("selected") for t in subtitles))
+        off.triggered.connect(lambda: self._select_subtitle_track("no"))
+        self.subtitle_menu.addAction(off)
+        if subtitles:
             self.subtitle_menu.addSeparator()
-            external = self.subtitle_menu.addAction("Load external subtitle…")
-            external.triggered.connect(self.open_external_subtitle)
-        except Exception:
-            # Track metadata may be unavailable briefly during a file transition.
-            return
+        for track in subtitles:
+            self._add_track_action(self.subtitle_menu, track, self._select_subtitle_track)
+        self.subtitle_menu.addSeparator()
+        external = self.subtitle_menu.addAction("Load external subtitle…")
+        external.triggered.connect(self.open_external_subtitle)
+
+    def _add_track_action(self, menu: QMenu, track: dict[str, Any], select) -> None:
+        action = QAction(self._track_label(track), menu)
+        action.setCheckable(True)
+        action.setChecked(bool(track.get("selected")))
+        action.triggered.connect(lambda checked=False, track_id=track.get("id"): select(track_id))
+        menu.addAction(action)
 
     def _select_audio_track(self, track_id: Any) -> None:
         if self.controller is not None and track_id is not None:
@@ -457,53 +434,58 @@ class PlayerPage(QWidget):
                 self._show_error("Could not select subtitle track", exc)
 
     def _try_load_pending_subtitle(self) -> None:
-        if self.controller is None or self.pending_subtitle is None or not self.controller.is_file_loaded():
+        if self.controller is None or self.pending_subtitle is None or not self.controller.is_loaded:
             return
         path = self.pending_subtitle
         try:
             self.controller.add_subtitle(path)
             self.pending_subtitle = None
             self.status_label.setText(f"Loaded subtitle: {path.name}")
-            self._last_track_signature = None
-            self._refresh_track_menus()
         except Exception as exc:
             self.pending_subtitle = None
             self._show_error("Could not load subtitle", exc)
 
     def _on_file_started(self) -> None:
-        self._last_track_signature = None
         self.status_label.setText("Opening media…")
 
     def _on_file_loaded(self) -> None:
         self.status_label.setText("Media loaded")
-        self._last_track_signature = None
         self._set_media_controls_enabled(True)
         self._try_load_pending_subtitle()
-        self._refresh_track_menus()
 
     def _on_file_ended(self) -> None:
         self.play_button.setText("▶  Play")
         self.status_label.setText("Playback ended")
 
-    def refresh_state(self) -> None:
-        if self.controller is None:
+    def _on_playback_error(self, message: str) -> None:
+        self.play_button.setText("▶  Play")
+        self.status_label.setText("Playback failed")
+        QMessageBox.warning(self, "Playback error", message)
+
+    def _on_position(self, position: float) -> None:
+        if self._is_seeking or self.controller is None:
             return
-        try:
-            position = self.controller.get_position()
-            duration = self.controller.get_duration()
-            if not self._is_seeking:
-                self.position_label.setText(self._format_time(position))
-                progress = int((position / duration) * 10000) if duration > 0 else 0
-                with QSignalBlocker(self.seek_slider):
-                    self.seek_slider.setValue(max(0, min(10000, progress)))
-            self.duration_label.setText(self._format_time(duration))
-            self.play_button.setText("▶  Play" if self.controller.is_paused() else "Ⅱ  Pause")
-            self._try_load_pending_subtitle()
-            self._refresh_track_menus()
-            if self.current_file and self.controller.is_file_loaded():
-                self.status_label.setText(f"libmpv · hwdec: {self.controller.get_hwdec_status()}")
-        except Exception as exc:
-            self.status_label.setText(f"Player state unavailable: {exc}")
+        self.position_label.setText(self._format_time(position))
+        duration = self.controller.duration
+        progress = int(position / duration * 10000) if duration > 0 else 0
+        with QSignalBlocker(self.seek_slider):
+            self.seek_slider.setValue(max(0, min(10000, progress)))
+
+    def _on_duration(self, duration: float) -> None:
+        self.duration_label.setText(self._format_time(duration))
+
+    def _on_paused(self, paused: bool) -> None:
+        self.play_button.setText("▶  Play" if paused else "Ⅱ  Pause")
+        if not paused and self.status_label.text() in ("Playback ended", "Stopped"):
+            self.status_label.setText("Playing")
+
+    def _on_muted(self, muted: bool) -> None:
+        self._muted = muted
+        self.mute_button.setText("Unmute" if muted else "Mute")
+
+    def _on_hwdec(self, hwdec: str) -> None:
+        if self.controller is not None and self.controller.is_loaded:
+            self.status_label.setText(f"libmpv · hwdec: {hwdec}")
 
     def _install_shortcuts(self) -> None:
         bindings = [
@@ -545,7 +527,7 @@ class PlayerPage(QWidget):
                 pass
 
     def shutdown(self) -> None:
-        self._state_timer.stop()
+        self._shut_down = True
         if self.controller is not None:
             self.controller.close()
             self.controller = None
