@@ -79,5 +79,11 @@ QComboBox QAbstractItemView {
     selection-background-color: #2b5e98;
     border: 1px solid #35445a;
 }
+QPushButton#transport { padding: 8px 9px; }
+QPushButton:checked { background: #2b5e98; border-color: #4c97f0; }
+QListWidget { background: #141a23; border: 1px solid #2b394b; border-radius: 10px; padding: 4px; }
+QListWidget::item { padding: 6px; border-radius: 6px; }
+QListWidget::item:selected { background: #26364c; }
+QFrame#videoSurface[fullscreen="true"] { border: none; border-radius: 0; background: #000000; }
 QStatusBar { background: #141a23; color: #93a0b1; border-top: 1px solid #263244; }
 """

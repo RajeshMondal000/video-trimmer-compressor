@@ -1,11 +1,12 @@
 """Player page backed by the reusable libmpv controller."""
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
-from PySide6.QtGui import QAction, QKeySequence, QShortcut
+from PySide6.QtCore import QProcess, QSignalBlocker, QStandardPaths, Qt, QTimer, Signal
+from PySide6.QtGui import QAction, QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QComboBox,
     QFileDialog,
@@ -16,27 +17,54 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QSlider,
+    QStyle,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from desktop_app.player.mpv_controller import LibMPVController
+from desktop_app.playlist.service import PLAYLIST_EXT, Item, PlaylistService, scan_folder
+from desktop_app.widgets.playlist_panel import PlaylistPanel, dropped_paths, format_time
 
 MEDIA_FILTER = (
     "Media files (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.ts *.mts *.mpg *.mpeg "
-    "*.wmv *.flv *.ogv *.mp3 *.flac *.wav *.m4a *.aac *.opus *.ogg);;"
+    "*.wmv *.flv *.ogv *.mp3 *.flac *.wav *.m4a *.aac *.opus *.ogg *.m2ts *.3gp *.wma *.m3u *.m3u8);;"
     "All files (*.*)"
 )
+PLAYLIST_FILTER = "Playlists (*.m3u8 *.m3u)"
+SPEEDS = ("0.25", "0.5", "0.75", "1.0", "1.25", "1.5", "1.75", "2.0", "2.5", "3.0", "4.0")
+SEEK_STEPS = (5, 10, 30, 60)
 SUBTITLE_FILTER = "Subtitle files (*.srt *.ass *.ssa *.vtt *.sup *.idx);;All files (*.*)"
+
+
+class SeekSlider(QSlider):
+    """Jumps to the clicked position, then drags normally."""
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton and self.width() > 0:
+            self.setValue(QStyle.sliderValueFromPosition(
+                self.minimum(), self.maximum(), int(event.position().x()), self.width()))
+        super().mousePressEvent(event)  # the handle is now under the cursor
+
+
+class VideoSurface(QFrame):
+    """Mouse handling for when libmpv has no video window over the frame."""
+
+    double_clicked = Signal()
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.double_clicked.emit()
 
 
 class PlayerPage(QWidget):
     home_requested = Signal()
     editor_requested = Signal()
     fullscreen_requested = Signal()
+    exit_fullscreen_requested = Signal()
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    def __init__(self, parent: QWidget | None = None, state_file: Path | None = None) -> None:
         super().__init__(parent)
         self.controller: LibMPVController | None = None
         self.current_file: Path | None = None
@@ -45,10 +73,18 @@ class PlayerPage(QWidget):
         self._shut_down = False
         self._is_seeking = False
         self._muted = False
+        self._state = "No media"
+        self._seek_step = 10
+        self._failed: set[Path] = set()
+        self._probe_queue: list[Item] = []
+        self._probe: QProcess | None = None
+        self.playlist = PlaylistService()
+        data_dir = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppDataLocation)
+        self._state_file = state_file or Path(data_dir) / "last_playlist.m3u8"
 
-        root = QVBoxLayout(self)
-        root.setContentsMargins(22, 17, 22, 16)
-        root.setSpacing(11)
+        root = self._root = QVBoxLayout(self)
+        root.setContentsMargins(18, 14, 18, 12)
+        root.setSpacing(9)
 
         header = QHBoxLayout()
         self.home_button = QPushButton("← Home")
@@ -69,36 +105,57 @@ class PlayerPage(QWidget):
         self.open_button.setObjectName("primaryButton")
         self.open_button.clicked.connect(self.open_media_dialog)
         header.addWidget(self.open_button)
+        self.playlist_button = QPushButton("Playlist")
+        self.playlist_button.setCheckable(True)
+        self.playlist_button.setChecked(True)
+        header.addWidget(self.playlist_button)
 
         self.edit_button = QPushButton("Edit Video ↗")
         self.edit_button.setObjectName("secondaryButton")
         self.edit_button.setToolTip("Open the Editor destination (desktop integration is a later stage)")
         self.edit_button.clicked.connect(self.editor_requested.emit)
         header.addWidget(self.edit_button)
-        root.addLayout(header)
+        self.header = QWidget()
+        self.header.setLayout(header)
+        header.setContentsMargins(0, 0, 0, 0)
+        root.addWidget(self.header)
 
-        self.video_surface = QFrame()
+        body = QHBoxLayout()
+        column = QVBoxLayout()
+        body.addLayout(column, 1)
+        self.panel = PlaylistPanel()
+        body.addWidget(self.panel)
+        root.addLayout(body, 1)
+
+        self.video_surface = VideoSurface()
+        self.video_surface.double_clicked.connect(self.fullscreen_requested.emit)
         self.video_surface.setObjectName("videoSurface")
         self.video_surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self.video_surface.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
-        self.video_surface.setMinimumSize(480, 270)
-        root.addWidget(self.video_surface, 1)
+        self.video_surface.setMinimumSize(400, 225)
+        column.addWidget(self.video_surface, 1)
 
-        info_row = QHBoxLayout()
-        self.file_label = QLabel("No media loaded")
+        self.info_bar = QWidget()
+        info_row = QHBoxLayout(self.info_bar)
+        info_row.setContentsMargins(0, 0, 0, 0)
+        self.file_label = QLabel("")
+        self.file_label.setMinimumWidth(1)
         self.file_label.setObjectName("fileLabel")
         self.file_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        self.status_label = QLabel("Player is ready")
+        self.status_label = QLabel("No media loaded")
         self.status_label.setObjectName("muted")
         info_row.addWidget(self.file_label, 1)
         info_row.addWidget(self.status_label)
-        root.addLayout(info_row)
+        column.addWidget(self.info_bar)
 
+        self.controls_bar = QWidget()
+        bar = QVBoxLayout(self.controls_bar)
+        bar.setContentsMargins(0, 0, 0, 0)
         timeline = QHBoxLayout()
         self.position_label = QLabel("00:00:00")
         self.position_label.setObjectName("timeLabel")
         self.position_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self.seek_slider = SeekSlider(Qt.Orientation.Horizontal)
         self.seek_slider.setRange(0, 10000)
         self.seek_slider.setEnabled(False)
         self.seek_slider.sliderPressed.connect(self._begin_seek)
@@ -110,86 +167,89 @@ class PlayerPage(QWidget):
         timeline.addWidget(self.position_label)
         timeline.addWidget(self.seek_slider, 1)
         timeline.addWidget(self.duration_label)
-        root.addLayout(timeline)
+        bar.addLayout(timeline)
 
-        controls = QHBoxLayout()
-        controls.setSpacing(7)
-        self.back_button = QPushButton("−10s")
-        self.back_button.clicked.connect(lambda: self._seek_relative(-10))
-        self.play_button = QPushButton("▶  Play")
+        transport = QHBoxLayout()
+        options = QHBoxLayout()
+        transport.setSpacing(5)
+
+        def button(text, slot, row, tip="", checkable=False):
+            widget = QPushButton(text)
+            widget.setObjectName("transport")
+            widget.setToolTip(tip)
+            widget.setCheckable(checkable)
+            widget.clicked.connect(lambda _=False: slot())
+            row.addWidget(widget)
+            return widget
+
+        self.previous_button = button("⏮", self.play_previous, transport, "Previous (P)")
+        self.back_button = button("−10s", lambda: self._seek_relative(-self._seek_step), transport)
+        self.play_button = button("▶  Play", self.toggle_play, transport, "Space")
         self.play_button.setObjectName("primaryButton")
-        self.play_button.setMinimumWidth(112)
-        self.play_button.clicked.connect(self.toggle_play)
-        self.stop_button = QPushButton("■  Stop")
-        self.stop_button.clicked.connect(self.stop)
-        self.forward_button = QPushButton("+10s")
-        self.forward_button.clicked.connect(lambda: self._seek_relative(10))
-        for button in (self.back_button, self.play_button, self.stop_button, self.forward_button):
-            button.setEnabled(False)
-            controls.addWidget(button)
-
-        controls.addSpacing(8)
-        speed_label = QLabel("Speed")
-        speed_label.setObjectName("muted")
-        controls.addWidget(speed_label)
-        self.speed_combo = QComboBox()
-        self.speed_combo.addItems([
-            "0.25×", "0.5×", "0.75×", "1.0×", "1.25×", "1.5×",
-            "1.75×", "2.0×", "2.5×", "3.0×", "4.0×",
-        ])
-        self.speed_combo.setCurrentText("1.0×")
-        self.speed_combo.setEnabled(False)
-        self.speed_combo.currentTextChanged.connect(self.change_speed)
-        controls.addWidget(self.speed_combo)
-
-        self.audio_button = QToolButton()
-        self.audio_button.setText("Audio ▾")
-        self.audio_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.audio_menu = QMenu(self.audio_button)
-        self.audio_button.setMenu(self.audio_menu)
-        self.audio_button.setEnabled(False)
-        controls.addWidget(self.audio_button)
-
-        self.subtitle_button = QToolButton()
-        self.subtitle_button.setText("Subtitles ▾")
-        self.subtitle_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.subtitle_menu = QMenu(self.subtitle_button)
-        self.subtitle_button.setMenu(self.subtitle_menu)
-        self.subtitle_button.setEnabled(False)
-        controls.addWidget(self.subtitle_button)
-
-        controls.addStretch(1)
-        volume_label = QLabel("Volume")
-        volume_label.setObjectName("muted")
-        controls.addWidget(volume_label)
+        self.play_button.setMinimumWidth(100)
+        self.stop_button = button("■", self.stop, transport, "Stop")
+        self.forward_button = button("+10s", lambda: self._seek_relative(self._seek_step), transport)
+        self.next_button = button("⏭", self.play_next, transport, "Next (N)")
+        transport.addStretch(1)
+        self.mute_button = button("Mute", self.toggle_mute, transport, "M")
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
         self.volume_slider.setRange(0, 100)
         self.volume_slider.setValue(70)
-        self.volume_slider.setMaximumWidth(125)
-        self.volume_slider.setEnabled(False)
+        self.volume_slider.setMaximumWidth(120)
         self.volume_slider.valueChanged.connect(self.change_volume)
-        controls.addWidget(self.volume_slider)
-        self.mute_button = QPushButton("Mute")
-        self.mute_button.setEnabled(False)
-        self.mute_button.clicked.connect(self.toggle_mute)
-        controls.addWidget(self.mute_button)
-        self.fullscreen_button = QPushButton("⛶")
-        self.fullscreen_button.setToolTip("Toggle fullscreen (F)")
-        self.fullscreen_button.setEnabled(False)
-        self.fullscreen_button.clicked.connect(self.fullscreen_requested.emit)
-        controls.addWidget(self.fullscreen_button)
-        root.addLayout(controls)
+        transport.addWidget(self.volume_slider)
+        self.fullscreen_button = button("⛶", self.fullscreen_requested.emit, transport,
+                                        "Fullscreen (F)")
 
-        help_text = QLabel(
-            "Space: play/pause   ·   ←/→: seek 5s   ·   ↑/↓: volume   ·   M: mute   ·   F: fullscreen   ·   Ctrl+O: open media"
-        )
-        help_text.setObjectName("muted")
-        root.addWidget(help_text)
+        self.speed_combo = QComboBox()
+        self.speed_combo.addItems([f"{speed}×" for speed in SPEEDS])
+        self.speed_combo.setCurrentText("1.0×")
+        self.speed_combo.currentTextChanged.connect(self.change_speed)
+        options.addWidget(self.speed_combo)
+        for name in ("audio", "subtitle"):
+            tool = QToolButton()
+            tool.setText("Audio ▾" if name == "audio" else "Subtitles ▾")
+            tool.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+            menu = QMenu(tool)
+            menu.setTitle("Audio" if name == "audio" else "Subtitles")
+            tool.setMenu(menu)
+            options.addWidget(tool)
+            setattr(self, f"{name}_button", tool)
+            setattr(self, f"{name}_menu", menu)
+        options.addStretch(1)
+        self.shuffle_button = button("Shuffle", self._toggle_shuffle, options, checkable=True)
+        self.repeat_button = button("Repeat: off", self._cycle_repeat, options)
+        self.stop_after_button = button("Stop after", self._toggle_stop_after, options,
+                                        "Stop after the current file", checkable=True)
+        bar.addLayout(transport)
+        bar.addLayout(options)
+        column.addWidget(self.controls_bar)
+
+        # Keys always reach the shortcuts, never a focused slider or button.
+        for kind in (QPushButton, QToolButton, QSlider, QComboBox):
+            for widget in self.findChildren(kind):
+                widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._set_media_controls_enabled(False)
+
+        self.playlist_button.toggled.connect(self.panel.setVisible)
+        self.panel.play_requested.connect(lambda i: self._play_item(self.playlist.select(i)))
+        self.panel.remove_requested.connect(self._remove_items)
+        self.panel.reorder_requested.connect(self._reorder_items)
+        self.panel.files_dropped.connect(lambda paths: self.open_paths(paths, play=False))
+        self.panel.add_files_requested.connect(self.add_files_dialog)
+        self.panel.add_folder_requested.connect(self.add_folder_dialog)
+        self.panel.load_requested.connect(self.load_playlist_dialog)
+        self.panel.save_requested.connect(self.save_playlist_dialog)
+        self.panel.clear_requested.connect(self._clear_playlist)
 
         self._build_empty_track_menus()
         self._install_shortcuts()
 
         self.setAcceptDrops(True)
+        self.video_surface.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.video_surface.customContextMenuRequested.connect(lambda _: self._show_context_menu())
+        self._restore_playlist()
 
     def activate(self) -> None:
         """Initialize libmpv after the native video widget has been realized."""
@@ -214,9 +274,10 @@ class PlayerPage(QWidget):
             controller.muted_changed.connect(self._on_muted)
             controller.tracks_changed.connect(self._refresh_track_menus)
             controller.hwdec_changed.connect(self._on_hwdec)
+            controller.mouse_action.connect(self._on_mouse_action)
             controller.set_volume(self.volume_slider.value())
+            controller.set_speed(float(self.speed_combo.currentText().rstrip("×")))
             self.controller = controller
-            self.status_label.setText("libmpv ready · open a local media file")
         except Exception as exc:
             self.status_label.setText("libmpv runtime unavailable")
             QMessageBox.critical(
@@ -227,47 +288,178 @@ class PlayerPage(QWidget):
             )
 
     def _set_media_controls_enabled(self, enabled: bool) -> None:
-        for widget in (
-            self.back_button, self.play_button, self.stop_button, self.forward_button,
-            self.speed_combo, self.audio_button, self.subtitle_button,
-            self.volume_slider, self.mute_button, self.fullscreen_button,
-        ):
+        for widget in (self.back_button, self.stop_button, self.forward_button,
+                       self.audio_button, self.subtitle_button, self.seek_slider):
             widget.setEnabled(enabled)
-        self.seek_slider.setEnabled(enabled)
+
+    def _set_state(self, state: str, detail: str = "") -> None:
+        self._state = state
+        self.status_label.setText(f"{state} · {detail}" if detail else state)
+        self.play_button.setText("Ⅱ  Pause" if state in ("Playing", "Loading") else "▶  Play")
+
+    # --- opening and playlist ---
+    def _start_dir(self) -> str:
+        return str(self.current_file.parent if self.current_file else Path.home())
+
+    def _pick_files(self, title: str) -> list[str]:
+        return QFileDialog.getOpenFileNames(self, title, self._start_dir(), MEDIA_FILTER)[0]
 
     def open_media_dialog(self) -> None:
-        start_dir = str(self.current_file.parent) if self.current_file else str(Path.home())
-        file_path, _ = QFileDialog.getOpenFileName(self, "Open local media", start_dir, MEDIA_FILTER)
-        if file_path:
-            self.load_media(file_path)
+        self.open_paths(self._pick_files("Open media"))
+
+    def add_files_dialog(self) -> None:
+        self.open_paths(self._pick_files("Add to playlist"), play=False)
+
+    def _pick_folder(self) -> list[str]:
+        folder = QFileDialog.getExistingDirectory(self, "Choose a folder", self._start_dir())
+        return [folder] if folder else []
+
+    def open_folder_dialog(self) -> None:
+        self.open_paths(self._pick_folder())
+
+    def add_folder_dialog(self) -> None:
+        self.open_paths(self._pick_folder(), play=False)
+
+    def load_playlist_dialog(self) -> None:
+        path = QFileDialog.getOpenFileName(self, "Load playlist", self._start_dir(), PLAYLIST_FILTER)[0]
+        if path:
+            self.open_paths([path], play=False)
+
+    def save_playlist_dialog(self) -> None:
+        path = QFileDialog.getSaveFileName(
+            self, "Save playlist", str(Path(self._start_dir()) / "playlist.m3u8"), PLAYLIST_FILTER)[0]
+        if path:
+            try:
+                self.playlist.save(path)
+            except OSError as exc:
+                self._show_error("Could not save playlist", exc)
+
+    def open_paths(self, paths, play: bool = True) -> None:
+        """Add files, folders or playlists; optionally play the first new entry."""
+        added: list[Item] = []
+        try:
+            for path in map(Path, paths):
+                if path.is_dir():
+                    added += self.playlist.add(scan_folder(path))
+                elif path.suffix.lower() in PLAYLIST_EXT:
+                    added += self.playlist.load(path)
+                else:
+                    added += self.playlist.add([path])
+        except OSError as exc:
+            self._show_error("Could not open", exc)
+        self._refresh_playlist()
+        self._queue_probes(added)
+        if play and added:
+            self._failed.clear()
+            self._play_item(self.playlist.select(self.playlist.items.index(added[0])))
 
     def load_media(self, file_path: str | Path) -> None:
+        self.open_paths([file_path])
+
+    def _play_item(self, item: Item | None) -> None:
+        if item is None:
+            return
+        self._refresh_playlist()
+        if item.missing:
+            self._set_state("Error", "file not found")
+            QMessageBox.warning(self, "File not found", f"This file is unavailable:\n{item.path}")
+            return
         self._initialize_controller()  # no-op when the engine already exists
         if self.controller is None:
             return
-        path = Path(file_path).expanduser().resolve()
-        if not path.is_file():
-            QMessageBox.warning(self, "File not found", f"The selected media file does not exist:\n{path}")
-            return
+        self.current_file = item.path
+        self.pending_subtitle = None
+        self.file_label.setText(item.name)
+        self.file_label.setToolTip(str(item.path))
+        self.position_label.setText("00:00:00")
+        self.duration_label.setText("00:00:00")
+        self.seek_slider.setValue(0)
+        self._build_empty_track_menus()
+        self._set_state("Loading")
         try:
-            self.controller.open(path)
-            self.current_file = path
-            self.pending_subtitle = None
-            self.file_label.setText(path.name)
-            self.file_label.setToolTip(str(path))
-            self.status_label.setText("Opening media…")
-            self.play_button.setText("Ⅱ  Pause")
-            self.position_label.setText("00:00:00")
-            self.duration_label.setText("00:00:00")
-            self.seek_slider.setValue(0)
-            self._build_empty_track_menus()
+            self.controller.open(item.path)
             self._set_media_controls_enabled(True)
         except Exception as exc:
-            QMessageBox.critical(self, "Could not open media", str(exc))
+            self._set_state("Error")
+            self._show_error("Could not open media", exc)
 
+    def play_next(self) -> None:
+        self._play_item(self.playlist.next())
+
+    def play_previous(self) -> None:
+        self._play_item(self.playlist.previous())
+
+    def _refresh_playlist(self) -> None:
+        self.panel.refresh(self.playlist.items, self.playlist.current_index)
+
+    def _remove_items(self, rows: list) -> None:
+        self.playlist.remove(rows)
+        self._refresh_playlist()
+
+    def _reorder_items(self, order: list) -> None:
+        self.playlist.reorder(order)
+        self._refresh_playlist()
+
+    def _clear_playlist(self) -> None:
+        self.playlist.clear()
+        self._probe_queue.clear()
+        self._refresh_playlist()
+
+    def _toggle_shuffle(self) -> None:
+        self.playlist.shuffle = self.shuffle_button.isChecked()
+
+    def _cycle_repeat(self) -> None:
+        modes = self.playlist.REPEAT_MODES
+        self.playlist.repeat = modes[(modes.index(self.playlist.repeat) + 1) % len(modes)]
+        self.repeat_button.setText(f"Repeat: {self.playlist.repeat}")
+
+    def _toggle_stop_after(self) -> None:
+        self.playlist.stop_after_current = self.stop_after_button.isChecked()
+
+    def _restore_playlist(self) -> None:
+        try:
+            if self._state_file.is_file():
+                self._queue_probes(self.playlist.load(self._state_file))
+        except OSError:
+            pass
+        self._refresh_playlist()
+
+    def _queue_probes(self, items: list[Item]) -> None:
+        """Read durations with ffprobe (if installed), one file at a time."""
+        self._probe_queue += [i for i in items if i.duration is None and not i.missing]
+        self._probe_next()
+
+    def _probe_next(self) -> None:
+        ffprobe = shutil.which("ffprobe")
+        if not ffprobe or self._probe is not None or not self._probe_queue or self._shut_down:
+            return
+        item = self._probe_queue.pop(0)
+        process = self._probe = QProcess(self)
+
+        def done(*_):
+            try:
+                item.duration = float(bytes(process.readAllStandardOutput()).decode().strip())
+            except ValueError:
+                pass
+            self._probe = None
+            process.deleteLater()
+            self._refresh_playlist()
+            self._probe_next()
+
+        process.finished.connect(done)
+        process.errorOccurred.connect(
+            lambda error: done() if error == QProcess.ProcessError.FailedToStart else None)
+        process.start(ffprobe, ["-v", "error", "-show_entries", "format=duration",
+                                "-of", "default=nw=1:nk=1", str(item.path)])
+
+    # --- transport ---
     def toggle_play(self) -> None:
         if self.controller is None or self.current_file is None:
-            self.open_media_dialog()
+            if not self.playlist.items:
+                self.open_media_dialog()
+                return
+            index = max(0, self.playlist.current_index)
+            self._play_item(self.playlist.select(index))
             return
         try:
             self.controller.toggle_pause()
@@ -275,12 +467,11 @@ class PlayerPage(QWidget):
             self._show_error("Playback control failed", exc)
 
     def stop(self) -> None:
-        if self.controller is None:
+        if self.controller is None or self.current_file is None:
             return
         try:
             self.controller.stop()
-            self.play_button.setText("▶  Play")
-            self.status_label.setText("Stopped")
+            self._set_state("Stopped")
         except Exception as exc:
             self._show_error("Stop failed", exc)
 
@@ -297,7 +488,7 @@ class PlayerPage(QWidget):
     def _preview_seek(self, value: int) -> None:
         duration = self.controller.duration if self.controller else 0.0
         target = duration * value / 10000.0
-        self.position_label.setText(self._format_time(target))
+        self.position_label.setText(format_time(target))
 
     def _finish_seek(self) -> None:
         self._is_seeking = False
@@ -446,56 +637,137 @@ class PlayerPage(QWidget):
             self._show_error("Could not load subtitle", exc)
 
     def _on_file_started(self) -> None:
-        self.status_label.setText("Opening media…")
+        self._set_state("Loading")
 
     def _on_file_loaded(self) -> None:
-        self.status_label.setText("Media loaded")
+        self._set_state("Paused" if self.controller.is_paused else "Playing")
         self._set_media_controls_enabled(True)
         self._try_load_pending_subtitle()
 
     def _on_file_ended(self) -> None:
-        self.play_button.setText("▶  Play")
-        self.status_label.setText("Playback ended")
+        self._set_state("Ended")
+        finished = self.current_file
+        # Deferred so this signal finishes before another file is opened.
+        QTimer.singleShot(0, lambda: self._advance(finished))
+
+    def _advance(self, finished: Path | None) -> None:
+        if not self._shut_down and self._state == "Ended" and finished == self.current_file:
+            self._play_item(self.playlist.next(auto=True))
 
     def _on_playback_error(self, message: str) -> None:
-        self.play_button.setText("▶  Play")
-        self.status_label.setText("Playback failed")
-        QMessageBox.warning(self, "Playback error", message)
+        self._set_state("Error", message)
+        self._failed.add(self.current_file)
+        item = self.playlist.next()
+        if item is not None and item.path not in self._failed:
+            self._play_item(item)  # skip the bad file and keep playing
+        else:
+            QMessageBox.warning(self, "Playback error", message)
 
     def _on_position(self, position: float) -> None:
         if self._is_seeking or self.controller is None:
             return
-        self.position_label.setText(self._format_time(position))
+        self.position_label.setText(format_time(position))
         duration = self.controller.duration
         progress = int(position / duration * 10000) if duration > 0 else 0
         with QSignalBlocker(self.seek_slider):
             self.seek_slider.setValue(max(0, min(10000, progress)))
 
     def _on_duration(self, duration: float) -> None:
-        self.duration_label.setText(self._format_time(duration))
+        self.duration_label.setText(format_time(duration))
+        item = self.playlist.current
+        if duration > 0 and item and item.path == self.current_file and item.duration != duration:
+            item.duration = duration
+            self._refresh_playlist()
 
     def _on_paused(self, paused: bool) -> None:
-        self.play_button.setText("▶  Play" if paused else "Ⅱ  Pause")
-        if not paused and self.status_label.text() in ("Playback ended", "Stopped"):
-            self.status_label.setText("Playing")
+        if self.controller is None or not self.controller.is_loaded:
+            return
+        if not paused:
+            self._set_state("Playing")
+        elif self._state == "Playing":
+            self._set_state("Paused")
 
     def _on_muted(self, muted: bool) -> None:
         self._muted = muted
         self.mute_button.setText("Unmute" if muted else "Mute")
 
     def _on_hwdec(self, hwdec: str) -> None:
-        if self.controller is not None and self.controller.is_loaded:
-            self.status_label.setText(f"libmpv · hwdec: {hwdec}")
+        self.status_label.setToolTip(f"Hardware decoding: {hwdec}")
+
+    # --- fullscreen and context menu ---
+    def set_fullscreen(self, enabled: bool) -> None:
+        for widget in (self.header, self.info_bar, self.controls_bar):
+            widget.setVisible(not enabled)
+        self.panel.setVisible(not enabled and self.playlist_button.isChecked())
+        self._root.setContentsMargins(*((0, 0, 0, 0) if enabled else (18, 14, 18, 12)))
+        self.video_surface.setProperty("fullscreen", enabled)
+        self.video_surface.style().unpolish(self.video_surface)
+        self.video_surface.style().polish(self.video_surface)
+        self.setFocus()
+
+    def _on_mouse_action(self, action: str) -> None:
+        self.window().activateWindow()
+        self.setFocus()
+        if action == "fullscreen":
+            self.fullscreen_requested.emit()
+        elif action == "context":
+            self._show_context_menu()
+
+    def _set_seek_step(self, seconds: int) -> None:
+        self._seek_step = seconds
+        self.back_button.setText(f"−{seconds}s")
+        self.forward_button.setText(f"+{seconds}s")
+
+    def _build_context_menu(self) -> QMenu:
+        menu = QMenu(self)
+
+        def add(target, text, slot, checked=None):
+            action = target.addAction(text)
+            if checked is not None:
+                action.setCheckable(True)
+                action.setChecked(checked)
+            action.triggered.connect(lambda _=False: slot())
+
+        add(menu, "Play / Pause", self.toggle_play)
+        add(menu, "Stop", self.stop)
+        add(menu, "Previous", self.play_previous)
+        add(menu, "Next", self.play_next)
+        seek = menu.addMenu("Seek")
+        add(seek, "Back", lambda: self._seek_relative(-self._seek_step))
+        add(seek, "Forward", lambda: self._seek_relative(self._seek_step))
+        seek.addSeparator()
+        for step in SEEK_STEPS:
+            add(seek, f"Step {step}s", lambda s=step: self._set_seek_step(s), step == self._seek_step)
+        speed = menu.addMenu("Speed")
+        for index, value in enumerate(SPEEDS):
+            add(speed, f"{value}×", lambda i=index: self.speed_combo.setCurrentIndex(i),
+                index == self.speed_combo.currentIndex())
+        menu.addMenu(self.audio_menu).setEnabled(self.audio_button.isEnabled())
+        menu.addMenu(self.subtitle_menu).setEnabled(self.subtitle_button.isEnabled())
+        menu.addSeparator()
+        add(menu, "Fullscreen", self.fullscreen_requested.emit, self.window().isFullScreen())
+        add(menu, "Open media…", self.open_media_dialog)
+        add(menu, "Show playlist", self.playlist_button.toggle, self.playlist_button.isChecked())
+        add(menu, "Home", self.home_requested.emit)
+        return menu
+
+    def _show_context_menu(self) -> None:
+        menu = self._build_context_menu()
+        menu.exec(QCursor.pos())
+        menu.deleteLater()
 
     def _install_shortcuts(self) -> None:
         bindings = [
             ("Space", self.toggle_play),
-            ("Left", lambda: self._seek_relative(-5)),
-            ("Right", lambda: self._seek_relative(5)),
+            ("Left", lambda: self._seek_relative(-self._seek_step)),
+            ("Right", lambda: self._seek_relative(self._seek_step)),
             ("Up", lambda: self.volume_slider.setValue(min(100, self.volume_slider.value() + 5))),
             ("Down", lambda: self.volume_slider.setValue(max(0, self.volume_slider.value() - 5))),
             ("M", self.toggle_mute),
             ("F", self.fullscreen_requested.emit),
+            ("Escape", self.exit_fullscreen_requested.emit),
+            ("N", self.play_next),
+            ("P", self.play_previous),
         ]
         self._shortcuts: list[QShortcut] = []
         for key, callback in bindings:
@@ -511,9 +783,9 @@ class PlayerPage(QWidget):
             event.ignore()
 
     def dropEvent(self, event) -> None:  # noqa: N802
-        paths = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+        paths = dropped_paths(event)
         if paths:
-            self.load_media(paths[0])
+            self.open_paths(paths)
             event.acceptProposedAction()
         else:
             event.ignore()
@@ -528,16 +800,18 @@ class PlayerPage(QWidget):
 
     def shutdown(self) -> None:
         self._shut_down = True
+        if self._probe is not None:
+            self._probe.blockSignals(True)
+            self._probe.kill()
+            self._probe.waitForFinished(1000)
+        try:
+            self._state_file.parent.mkdir(parents=True, exist_ok=True)
+            self.playlist.save(self._state_file)
+        except OSError:
+            pass
         if self.controller is not None:
             self.controller.close()
             self.controller = None
-
-    @staticmethod
-    def _format_time(seconds: float) -> str:
-        total = max(0, int(seconds))
-        hours, remainder = divmod(total, 3600)
-        minutes, secs = divmod(remainder, 60)
-        return f"{hours:02d}:{minutes:02d}:{secs:02d}"
 
     def _show_error(self, title: str, error: Exception) -> None:
         QMessageBox.warning(self, title, str(error))

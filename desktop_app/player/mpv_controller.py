@@ -36,6 +36,8 @@ class LibMPVController(QObject):
     tracks_changed = Signal(list)
     hwdec_changed = Signal(str)
 
+    mouse_action = Signal(str)  # "click", "fullscreen" or "context"
+
     _mpv_message = Signal(str, object)
 
     def __init__(self, native_window_id: int, parent: QObject | None = None,
@@ -65,6 +67,10 @@ class LibMPVController(QObject):
             self._mpv.register_event_callback(self._on_event)
             for name in OBSERVED:
                 self._mpv.observe_property(name, self._on_property)
+            # The embedded video window receives the mouse, so libmpv reports it.
+            for button, action in (("MBTN_LEFT", "click"), ("MBTN_LEFT_DBL", "fullscreen"),
+                                   ("MBTN_RIGHT", "context")):
+                self._mpv.command("keybind", button, f"script-message vtc {action}")
         except Exception as exc:
             self.close()
             raise PlaybackError(f"libmpv could not initialize: {exc}") from exc
@@ -80,6 +86,11 @@ class LibMPVController(QObject):
             # Copy now: the event memory is only valid during this callback.
             data = event.data
             self._mpv_message.emit("end-file", (data.reason, data.error))
+
+        elif kind == getattr(self._events, "CLIENT_MESSAGE", None):
+            args = [a.decode() if isinstance(a, bytes) else a for a in event.data.args]
+            if len(args) == 2 and args[0] == "vtc":
+                self._mpv_message.emit("mouse", args[1])
 
     def _on_property(self, name: str, value: Any) -> None:
         # Strings and track data are re-read on the main thread.
@@ -114,6 +125,8 @@ class LibMPVController(QObject):
         elif name == "hwdec-current":
             current = self._read("hwdec_current")
             self.hwdec_changed.emit(str(current) if current else "software / not reported")
+        elif name == "mouse":
+            self.mouse_action.emit(value)
         elif name == "start-file":
             self._loaded = False
             self.file_started.emit()
@@ -246,6 +259,10 @@ class LibMPVController(QObject):
     @property
     def tracks(self) -> list[dict[str, Any]]:
         return [dict(track) for track in self._tracks]
+
+    @property
+    def is_paused(self) -> bool:
+        return self._paused
 
     @property
     def is_loaded(self) -> bool:
