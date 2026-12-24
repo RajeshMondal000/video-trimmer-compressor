@@ -1,5 +1,4 @@
-# Desktop-only dependencies. requirements.txt belongs only to
-# the separate Flask web edition (app.py).
+# Runtime dependencies (build_exe.cmd also installs PyInstaller).
 PySide6>=6.8,<7
 mpv==1.0.8
 

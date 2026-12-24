@@ -42,12 +42,16 @@ QScrollArea { border:0; }
 
 
 def thumbnail(path: Path) -> QIcon:
-    result = subprocess.run(
-        [find_tool("ffmpeg"), "-v", "error", "-ss", "1", "-i", str(path), "-frames:v", "1",
-         "-vf", "scale=192:-2", "-f", "image2pipe", "-c:v", "png", "-"],
-        capture_output=True, timeout=30, creationflags=NO_WINDOW)
+    """First-second frame as an icon; an empty icon if it cannot be made."""
     image = QPixmap()
-    image.loadFromData(result.stdout)
+    try:
+        result = subprocess.run(
+            [find_tool("ffmpeg"), "-v", "error", "-ss", "1", "-i", str(path), "-frames:v", "1",
+             "-vf", "scale=192:-2", "-f", "image2pipe", "-c:v", "png", "-"],
+            capture_output=True, stdin=subprocess.DEVNULL, timeout=10, creationflags=NO_WINDOW)
+        image.loadFromData(result.stdout)
+    except (OSError, TypeError, subprocess.SubprocessError):
+        pass
     return QIcon(image)
 
 
@@ -233,6 +237,10 @@ class EditorPage(QWidget):
 
     def load_file(self, path) -> None:
         self.add_files([path])
+
+    @property
+    def is_exporting(self) -> bool:
+        return self._process is not None
 
     def shutdown(self) -> None:
         self.cancel()

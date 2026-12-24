@@ -170,13 +170,18 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self,
             "About Video Trimmer & Compressor",
-            "Video Trimmer & Compressor Desktop Preview\n"
+            "Video Trimmer & Compressor \n"
             "Video player with playlist\n\n"
             "Local-first media playback powered by libmpv.\n"
             "Includes the FFmpeg-based video editor.",
         )
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self.editor_page.is_exporting and QMessageBox.question(
+                self, "Export running", "Closing will cancel the export. Close anyway?") \
+                != QMessageBox.StandardButton.Yes:
+            event.ignore()
+            return
         self.set_fullscreen(False)
         self.player_page.preferences.set("geometry", self.saveGeometry())
         self.player_page.shutdown()

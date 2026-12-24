@@ -43,7 +43,7 @@ def _tool(name: str) -> str:
 def probe(path) -> MediaInfo:
     result = subprocess.run(
         [_tool("ffprobe"), "-v", "error", "-print_format", "json", "-show_streams",
-         "-show_format", str(path)], capture_output=True, text=True,
+         "-show_format", str(path)], capture_output=True, text=True, stdin=subprocess.DEVNULL,
         encoding="utf-8", errors="replace", creationflags=NO_WINDOW, timeout=60)
     data = json.loads(result.stdout or "{}")
     streams = data.get("streams", [])
@@ -84,13 +84,23 @@ def kept_segments(duration: float, ranges, mode: str = "cut") -> list[tuple[floa
     return [(a, b) for a, b in merged if b - a > 0.05]
 
 
+UNSUPPORTED = {  # codecs FFmpeg cannot write into the container
+    "mp4": {"libvpx", "prores_ks", "dnxhd"},
+    "mov": {"libvpx", "libvpx-vp9", "libaom-av1", "libopus", "flac"},
+}
+
+
 def build_command(clips, settings: Settings, output) -> tuple[list[str], float]:
     """clips: [(MediaInfo, [(start, end), ...])]. Returns (command, output seconds)."""
     parts = [(info, a, b - a) for info, segments in clips for a, b in segments]
     if not parts:
         raise ValueError("Everything is cut out. Nothing to export.")
     first = parts[0][0]
+    container = Path(output).suffix.lower().lstrip(".")
     if settings.mode == "copy":  # no re-encode: cuts land on keyframes
+        if len({(i.width, i.height, round(i.fps, 2), i.has_audio) for i, _ in clips}) > 1:
+            raise ValueError("These videos differ in size, frame rate or audio, so they cannot "
+                             "be merged in Copy mode. Choose Quality, Size or CRF instead.")
         listing = Path(f"{output}.txt")
         listing.write_text("".join(
             "file '{}'\ninpoint {:.3f}\noutpoint {:.3f}\n".format(
@@ -124,6 +134,10 @@ def build_command(clips, settings: Settings, output) -> tuple[list[str], float]:
     if webm:
         video = video if video in ("libvpx", "libvpx-vp9", "libaom-av1") else "libvpx-vp9"
         sound = sound if sound in ("libopus", "libvorbis") else "libopus"
+    bad = UNSUPPORTED.get(container, set()) & ({video, sound} if audio else {video})
+    if bad:
+        names = ", ".join(sorted(n.removeprefix("lib").removesuffix("_ks") for n in bad))
+        raise ValueError(f"{container.upper()} cannot hold {names}. Choose MKV or another codec.")
     command += ["-filter_complex", ";".join(filters), "-map", "[v]", "-c:v", video]
     if video == "prores_ks":
         command += ["-profile:v", "3", "-pix_fmt", "yuv422p10le"]
