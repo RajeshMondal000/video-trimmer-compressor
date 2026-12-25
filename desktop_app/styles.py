@@ -57,8 +57,8 @@ QFrame#surfaceCard {
 }
 QFrame#videoSurface {
     background: #05070a;
-    border: 1px solid #2c394a;
-    border-radius: 10px;
+    border: none;
+    border-radius: 0;
 }
 QFrame#heroAccent {
     background: #1b2d45;

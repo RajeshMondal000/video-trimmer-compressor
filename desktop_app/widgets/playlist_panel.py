@@ -63,9 +63,9 @@ class PlaylistPanel(QFrame):
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.setFixedWidth(270)
+        self.setFixedWidth(290)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setContentsMargins(10, 8, 10, 8)
         self.title = QLabel("Playlist (0)")
         self.title.setObjectName("sectionTitle")
         layout.addWidget(self.title)

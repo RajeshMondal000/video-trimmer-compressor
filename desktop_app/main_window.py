@@ -39,67 +39,115 @@ class MainWindow(QMainWindow):
 
         self._was_maximized = False
         self._create_menus()
-        tools = self.menuBar().addMenu("&Library")
-        for text, key, slot in (("Open library", "Ctrl+L", self.player_page.show_library),
-                                ("Preferences…", "Ctrl+,", self.player_page.show_preferences)):
-            action = QAction(text, self)
-            action.setShortcut(QKeySequence(key))
-            action.triggered.connect(lambda _=False, run=slot: (self.show_player(), run()))
-            tools.addAction(action)
-            self.addAction(action)
         self.player_page.preferences_changed.connect(self.apply_theme)
         self.apply_theme()
         geometry = self.player_page.preferences.blob("geometry")
         if geometry:
             self.restoreGeometry(geometry)
-        self.statusBar().showMessage("Ready")
         self.show_home()
 
     def _create_menus(self) -> None:
-        file_menu = self.menuBar().addMenu("&File")
-        home_action = QAction("Home", self)
-        home_action.setShortcut(QKeySequence("Ctrl+H"))
-        home_action.triggered.connect(self.show_home)
-        file_menu.addAction(home_action)
+        """VLC-style menu bar. Key hints after a tab are handled by the player page."""
+        page = self.player_page
 
-        open_action = QAction("Open media…", self)
-        open_action.setShortcut(QKeySequence("Ctrl+O"))
-        open_action.triggered.connect(self.open_media)
-        file_menu.addAction(open_action)
-        folder_action = QAction("Open folder…", self)
-        folder_action.triggered.connect(self.open_folder)
-        file_menu.addAction(folder_action)
-        file_menu.addSeparator()
+        def add(menu, text, slot, key="", player=True):
+            action = QAction(text, self)
+            if key:
+                action.setShortcut(QKeySequence(key))
+                self.addAction(action)  # keeps working when the menu bar is hidden
 
-        exit_action = QAction("Exit", self)
-        exit_action.setShortcut(QKeySequence("Alt+F4"))
-        exit_action.triggered.connect(self.close)
-        file_menu.addAction(exit_action)
+            def run(_=False):
+                if player:
+                    self.show_player()
+                slot()
 
-        navigate_menu = self.menuBar().addMenu("&Navigate")
-        player_action = QAction("Video Player", self)
-        player_action.setShortcut(QKeySequence("Ctrl+1"))
-        player_action.triggered.connect(self.show_player)
-        navigate_menu.addAction(player_action)
+            action.triggered.connect(run)
+            menu.addAction(action)
+            return action
 
-        editor_action = QAction("Video Editor", self)
-        editor_action.setShortcut(QKeySequence("Ctrl+2"))
-        editor_action.triggered.connect(self.show_editor)
-        navigate_menu.addAction(editor_action)
+        def check(menu, text, slot, state):
+            action = add(menu, text, slot)
+            action.setCheckable(True)
+            menu.aboutToShow.connect(lambda: action.setChecked(state()))
 
-        view_menu = self.menuBar().addMenu("&View")
-        fullscreen_action = QAction("Toggle Fullscreen", self)
-        fullscreen_action.setShortcut(QKeySequence("F11"))
-        fullscreen_action.triggered.connect(self.toggle_fullscreen)
-        view_menu.addAction(fullscreen_action)
+        bar = self.menuBar()
+        menu = bar.addMenu("&Media")
+        add(menu, "Open files…", page.open_media_dialog, "Ctrl+O")
+        add(menu, "Open folder…", page.open_folder_dialog, "Ctrl+F")
+        add(menu, "Add to playlist…", page.add_files_dialog)
+        add(menu, "Load playlist…", page.load_playlist_dialog)
+        add(menu, "Save playlist…", page.save_playlist_dialog)
+        menu.addSeparator()
+        add(menu, "Exit", self.close, "Ctrl+Q", player=False)
 
-        self.addActions([home_action, open_action, exit_action, player_action,
-                         editor_action, fullscreen_action])
+        menu = bar.addMenu("&Playback")
+        add(menu, "Play / Pause\tSpace", page.toggle_play)
+        add(menu, "Stop", page.stop)
+        add(menu, "Previous\tP", page.play_previous)
+        add(menu, "Next\tN", page.play_next)
+        add(menu, "Jump back\tLeft", page.back_button.click)
+        add(menu, "Jump forward\tRight", page.forward_button.click)
+        speed = menu.addMenu("Speed")
+        speed.aboutToShow.connect(lambda: page.fill_speed_menu(speed))
+        menu.addSeparator()
+        add(menu, "Set loop A\t[", lambda: page.mark_loop(0))
+        add(menu, "Set loop B\t]", lambda: page.mark_loop(1))
+        add(menu, "Clear loop", page.clear_loop)
+        menu.addSeparator()
+        check(menu, "Shuffle", page._toggle_shuffle, lambda: page.playlist.shuffle)
+        repeat = add(menu, "Repeat", page._cycle_repeat)
+        menu.aboutToShow.connect(lambda: repeat.setText(f"Repeat: {page.playlist.repeat}"))
+        check(menu, "Stop after current", page._toggle_stop_after,
+              lambda: page.playlist.stop_after_current)
 
-        help_menu = self.menuBar().addMenu("&Help")
-        about_action = QAction("About", self)
-        about_action.triggered.connect(self.show_about)
-        help_menu.addAction(about_action)
+        menu = bar.addMenu("&Audio")
+        menu.addMenu(page.audio_menu)
+        add(menu, "Load audio file…", page.open_external_audio)
+        add(menu, "Remove audio file", lambda: page.remove_external("audio"))
+        menu.addSeparator()
+        add(menu, "Mute\tM", page.toggle_mute)
+        add(menu, "Audio settings…", page.show_settings)
+
+        menu = bar.addMenu("V&ideo")
+        add(menu, "Fullscreen\tF", self.toggle_fullscreen, "F11")
+        add(menu, "Take screenshot\tC", page.take_screenshot)
+        add(menu, "Next frame\t.", page.step_frame)
+        add(menu, "Previous frame\t,", lambda: page.step_frame(True))
+        menu.addSeparator()
+        aspect = menu.addMenu("Aspect ratio")
+        for value in ("Original", "16:9", "4:3", "21:9", "1:1"):
+            add(aspect, value, lambda v=value: page.video_action("set_aspect", v))
+        crop = menu.addMenu("Crop")
+        for value in ("None", "16:9", "4:3", "21:9", "1:1"):
+            add(crop, value, lambda v=value: page.video_action("set", "crop", v))
+        add(menu, "Rotate 90°", lambda: page.video_action("rotate"))
+        add(menu, "Zoom in", lambda: page.video_action("zoom", 0.1))
+        add(menu, "Zoom out", lambda: page.video_action("zoom", -0.1))
+        add(menu, "Reset picture", lambda: page.video_action("reset"))
+
+        menu = bar.addMenu("&Subtitle")
+        menu.addMenu(page.subtitle_menu)
+        add(menu, "Load subtitle file…", page.open_external_subtitle)
+        add(menu, "Remove subtitle file", lambda: page.remove_external("sub"))
+        add(menu, "Earlier\tZ", lambda: page.shift_subtitles(-0.1))
+        add(menu, "Later\tX", lambda: page.shift_subtitles(0.1))
+        add(menu, "Subtitle settings…", page.show_settings)
+
+        menu = bar.addMenu("&Tools")
+        add(menu, "Video editor", self.show_editor, "Ctrl+2", player=False)
+        add(menu, "Edit current video", self.edit_current, "Ctrl+E", player=False)
+        add(menu, "Add bookmark…\tB", page.add_bookmark)
+        add(menu, "Favorite\tD", page.toggle_favorite)
+        add(menu, "Library…", page.show_library, "Ctrl+L")
+        add(menu, "Preferences…", page.show_preferences, "Ctrl+,")
+
+        menu = bar.addMenu("Vie&w")
+        add(menu, "Home", self.show_home, "Ctrl+H", player=False)
+        add(menu, "Video player", self.show_player, "Ctrl+1", player=False)
+        check(menu, "Playlist", page.playlist_button.toggle, page.playlist_button.isChecked)
+
+        menu = bar.addMenu("&Help")
+        add(menu, "About", self.show_about, player=False)
 
     def apply_theme(self) -> None:
         QApplication.instance().setStyleSheet(
@@ -108,12 +156,10 @@ class MainWindow(QMainWindow):
     def show_home(self) -> None:
         self._leave_player()
         self.stack.setCurrentWidget(self.home_page)
-        self.statusBar().showMessage("Home", 2500)
 
     def show_player(self) -> None:
         self.stack.setCurrentWidget(self.player_page)
         self.player_page.activate()
-        self.statusBar().showMessage("Video Player", 2500)
 
     def show_editor(self) -> None:
         self._leave_player()
@@ -133,14 +179,6 @@ class MainWindow(QMainWindow):
         self.set_fullscreen(False)
         self.player_page.deactivate()
 
-    def open_media(self) -> None:
-        self.show_player()
-        self.player_page.open_media_dialog()
-
-    def open_folder(self) -> None:
-        self.show_player()
-        self.player_page.open_folder_dialog()
-
     def open_paths(self, paths: list[str]) -> None:
         """Files passed on the command line, e.g. Explorer's "Open with"."""
         if paths:
@@ -157,7 +195,6 @@ class MainWindow(QMainWindow):
         if enabled:
             self._was_maximized = self.isMaximized()
         self.menuBar().setVisible(not enabled)
-        self.statusBar().setVisible(not enabled)
         self.player_page.set_fullscreen(enabled)
         if enabled:
             self.showFullScreen()  # on the monitor that currently holds the window
