@@ -1,15 +1,25 @@
 """Main desktop window and application navigation."""
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QObject, Qt
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import (QApplication, QHBoxLayout, QMainWindow, QMessageBox, QPushButton,
-                               QStackedWidget, QWidget)
+from PySide6.QtWidgets import (QAbstractSpinBox, QApplication, QComboBox, QHBoxLayout, QMainWindow,
+                               QMessageBox, QPushButton, QStackedWidget, QWidget)
 
 from desktop_app.pages.editor_page import EditorPage
 from desktop_app.pages.home_page import HomePage
 from desktop_app.pages.player_page import PlayerPage
 from desktop_app.styles import stylesheet
+
+
+class _NoWheelChange(QObject):
+    """Scrolling must not silently change a dropdown or number box."""
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if event.type() == QEvent.Type.Wheel and isinstance(obj, (QComboBox, QAbstractSpinBox)):
+            event.ignore()  # the parent can still scroll
+            return True
+        return False
 
 
 class MainWindow(QMainWindow):
@@ -19,6 +29,8 @@ class MainWindow(QMainWindow):
         self.resize(1280, 820)
         self.setMinimumSize(960, 640)
 
+        self._no_wheel = _NoWheelChange(self)
+        QApplication.instance().installEventFilter(self._no_wheel)
         self.stack = QStackedWidget(self)
         self.setCentralWidget(self.stack)
 
@@ -170,6 +182,7 @@ class MainWindow(QMainWindow):
             self.menuBar().setCornerWidget(holder, corner)
             return button
 
+        self.menuBar().setMinimumHeight(40)
         self.home_button = make(Qt.Corner.TopLeftCorner, "#303a4a", self.show_home)
         self.home_button.setText("⌂  Home")
         self.switch_button = make(Qt.Corner.TopRightCorner, "#2563c7", self._switch_page)
@@ -178,6 +191,9 @@ class MainWindow(QMainWindow):
 
     def _update_nav(self) -> None:
         page = self.stack.currentWidget()
+        for action in self.menuBar().actions():  # menus belong to the player only
+            action.setVisible(page is self.player_page)
+        self.menuBar().setVisible(page is not self.home_page and not self.isFullScreen())
         self.switch_button.setText("▶  Player" if page is self.editor_page else "✂  Edit video")
 
     def _switch_page(self) -> None:

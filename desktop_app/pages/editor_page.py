@@ -10,7 +10,7 @@ from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QListWidgetItem, QScrollArea, QSlider,
     QLabel, QListWidget, QMessageBox, QProgressBar, QPushButton, QSpinBox, QVBoxLayout,
-    QWidget)
+    QTabWidget, QWidget)
 
 from desktop_app.player.mpv_controller import LibMPVController
 from desktop_app.runtime import find_tool
@@ -38,6 +38,9 @@ QComboBox, QSpinBox, QListWidget { background:#202633; border:1px solid #3a4252;
 QSlider::groove:horizontal { height:6px; background:#2a2f3a; border-radius:3px; }
 QSlider::handle:horizontal { width:14px; margin:-4px 0; border-radius:7px; background:#4ea7ff; }
 QScrollArea { border:0; }
+QTabWidget::pane { border:1px solid #2a2f3a; border-radius:6px; }
+QTabBar::tab { background:#151922; padding:9px 14px; border:0; border-bottom:2px solid transparent; }
+QTabBar::tab:selected { border-bottom:2px solid #4ea7ff; font-weight:bold; }
 """
 
 
@@ -122,6 +125,7 @@ class EditorPage(QWidget):
         button("Add Video", self.add_dialog, metrics)
         self.surface = QFrame()
         self.surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
+        self.surface.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
         self.surface.setStyleSheet("background: black;")
         self.surface.setMinimumSize(420, 260)
         left.addWidget(self.surface, 1)
@@ -163,35 +167,46 @@ class EditorPage(QWidget):
         clips.addWidget(QLabel("Drag to reorder. Each clip keeps its own cuts."))
         button("✕ Remove selected", self.remove_clip, clips, "plain")
 
-        # Right pane: settings cards
-        holder = QWidget()
-        right = QVBoxLayout(holder)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(holder)
-        columns.addWidget(scroll, 90)
-        self.job_mode = combo("Mode:", [("Single video", "single"), ("Batch processing", "batch")], right)
-        upload = card("Upload Video", right)
+        # Right pane: settings tabs with the process button underneath
+        right = QVBoxLayout()
+        columns.addLayout(right, 90)
+        tabs = QTabWidget()
+        tabs.tabBar().setExpanding(True)
+        right.addWidget(tabs, 1)
+
+        def page(title):
+            content = QWidget()
+            layout = QVBoxLayout(content)
+            scroll = QScrollArea()
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(content)
+            tabs.addTab(scroll, title)
+            return layout
+
+        mode_tab, video_tab, audio_tab, compression_tab = map(
+            page, ("Mode", "Video", "Audio", "Compression"))
+        self.job_mode = combo("Mode:", [("Single video", "single"), ("Batch processing", "batch")], mode_tab)
+        upload = card("Upload Video", mode_tab)
         button("Choose Files", self.add_dialog, upload, "plain")
         self.info_label = QLabel("No file chosen")
         self.info_label.setWordWrap(True)
         upload.addWidget(self.info_label)
         self.preset = combo("Batch preset:", [("Single preset (all videos)", "single"),
                                               ("Custom per video", "custom")], upload)
-        box = card("Video Settings", right)
+        box = card("", video_tab)
         self.video_codec = combo("Video codec:", [
             ("H.264 (AVC)", "libx264"), ("H.265 (HEVC)", "libx265"), ("VP8", "libvpx"),
             ("VP9", "libvpx-vp9"), ("AV1", "libaom-av1"), ("ProRes", "prores_ks"),
             ("DNxHD / DNxHR", "dnxhd")], box)
         self.container = combo("Container:", [(x.upper() if x != "webm" else "WebM", x)
                                               for x in ("mp4", "mov", "webm", "mkv")], box)
-        box = card("Audio Settings", right)
+        box = card("", audio_tab)
         self.audio_codec = combo("Audio codec:", [
             ("AAC", "aac"), ("MP3", "libmp3lame"), ("Opus", "libopus"),
             ("Vorbis", "libvorbis"), ("FLAC (lossless)", "flac")], box)
         self.audio_kbps = combo("Audio bitrate:", [("Original (source)", 0)] + [
             (f"{n} kbps", n) for n in (32, 64, 96, 128, 160, 192, 256, 320)], box)
-        box = card("Compression Settings", right)
+        box = card("", compression_tab)
         self.compress = combo("Mode:", [
             ("Copy (no re-encode)", "copy"), ("Quality % (higher is better)", "quality"),
             ("Target File Size (MB)", "size"), ("Advanced: CRF", "crf")], box)
@@ -209,12 +224,13 @@ class EditorPage(QWidget):
         for widget in (self.compress, self.value):
             signal = widget.valueChanged if widget is self.value else widget.currentIndexChanged
             signal.connect(lambda *_: self.clip and self.refresh())
-        self.export_buttons = [button("Start Processing", self.process, right)]
+        for layout in (mode_tab, video_tab, audio_tab, compression_tab):
+            layout.addStretch(1)
+        self.export_buttons = [button("Process Video", self.process, right)]
         self.progress = QProgressBar()
         right.addWidget(self.progress)
         self.cancel_button = button("Cancel", self.cancel, right, "plain")
         self.cancel_button.setEnabled(False)
-        right.addStretch(1)
         self.job_mode.currentIndexChanged.connect(lambda *_: self.arrange())
         self.arrange()
 
@@ -331,11 +347,18 @@ class EditorPage(QWidget):
             if self.controller is None:
                 self.controller = LibMPVController(int(self.surface.winId()), self)
                 self.controller.position_changed.connect(self.on_position)
-                self.controller.file_loaded.connect(self.controller.pause)
+                self.controller.file_loaded.connect(self.on_preview_loaded)
+                self.controller.playback_error.connect(
+                    lambda text: QMessageBox.warning(self, "Preview failed", text))
             self.controller.open(self.clip.info.path)
         except Exception as exc:
             self._engine_failed = True
             QMessageBox.warning(self, "Preview unavailable", f"{exc}\n\nExport still works.")
+
+    def on_preview_loaded(self) -> None:
+        self.controller.pause()
+        if self.clip:  # the very first frame is often blank (fade-in)
+            self.seek(min(1.0, self.clip.info.duration / 2))
 
     def toggle_play(self) -> None:
         if self.controller is not None and self.clip:
