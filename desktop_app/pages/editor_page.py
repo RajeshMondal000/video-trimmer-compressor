@@ -4,13 +4,14 @@ from __future__ import annotations
 import subprocess
 import time
 from bisect import bisect
+from copy import copy
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QListWidgetItem, QScrollArea, QSlider,
-    QLabel, QListWidget, QMessageBox, QProgressBar, QPushButton, QSpinBox, QVBoxLayout,
+    QLabel, QListWidget, QMenu, QScrollBar, QMessageBox, QProgressBar, QPushButton, QSpinBox, QVBoxLayout,
     QSplitter, QTabWidget, QWidget)
 
 from desktop_app.player.mpv_controller import LibMPVController
@@ -44,6 +45,7 @@ QScrollArea { border:0; }
 QTabWidget::pane { border:1px solid #2a2f3a; border-radius:6px; }
 QTabBar::tab { background:#151922; padding:9px 8px; border:0; border-bottom:2px solid transparent; }
 QSplitter::handle:horizontal { background:#2a2f3a; margin:0 3px; }
+QPushButton::menu-indicator { image:none; }
 QTabBar::tab:selected { border-bottom:2px solid #4ea7ff; font-weight:bold; }
 """
 
@@ -152,15 +154,45 @@ class EditorPage(QWidget):
         left.addWidget(self.surface, 1)
         self._clicked_at = 0.0
         self.build_overlay()
+        box = card("", left)
+        tools = QHBoxLayout()
+        box.addLayout(tools)
+
+        def tool(text, slot, tip):
+            widget = button(text, slot, tools, "plain")
+            widget.setToolTip(tip)
+            return widget
+
+        tool("＋ Marker", self.add_range, "Add marker at the playhead (A)")
+        tool("－ Marker", self.delete_range, "Remove the nearest marker (Delete)")
+        tool("|◀", lambda: self.jump(False), "Previous marker (Up)")
+        tool("▶|", lambda: self.jump(True), "Next marker (Down)")
+        tool("‹ Frame", lambda: self.step_frame(True), "Previous frame (,)")
+        tool("Frame ›", lambda: self.step_frame(False), "Next frame (.)")
+        tool("↩", lambda: self.step(False), "Undo (Ctrl+Z)")
+        tool("↪", lambda: self.step(True), "Redo (Ctrl+Y)")
+        tools.addStretch(1)
+        tool("－", lambda: self.timeline.zoom(2), "Zoom out timeline (-)")
+        tool("＋", lambda: self.timeline.zoom(0.5), "Zoom in timeline (+)")
+        tool("Fit", lambda: self.timeline.fit(), "Show the whole video (0)")
+        more = QPushButton("More ▾")
+        more.setObjectName("plain")
+        menu = QMenu(more)
+        for text, slot in (("Select all sections", lambda: self.select_sections(lambda _: True)),
+                           ("Unselect all sections", lambda: self.select_sections(lambda _: False)),
+                           ("Invert selection", lambda: self.select_sections(lambda on: not on)),
+                           ("Remove all markers", self.clear_markers),
+                           ("Save current frame as image…\tS", self.save_frame),
+                           ("Keyboard and mouse help", self.show_help)):
+            menu.addAction(text).triggered.connect(lambda _=False, run=slot: run())
+        more.setMenu(menu)
+        tools.addWidget(more)
+
         controls = QHBoxLayout()
-        card("", left).addLayout(controls)
-        button("＋ Add Cut Range", self.add_range, controls)
-        button("Remove Marker", self.delete_range, controls)
-        button("↩", lambda: self.step(False), controls)
-        button("↪", lambda: self.step(True), controls)
+        box.addLayout(controls)
         self.mode = combo("", [("Cut selected", "cut"), ("Keep selected", "keep")], controls)
         self.mode.activated.connect(self.change_mode)
-        button("▶", self.play_result, controls)
+        button("▶ Preview result", self.play_result, controls)
         self.result = QSlider(Qt.Orientation.Horizontal)
         self.result.setRange(0, 1000)
         self.result.sliderMoved.connect(self.seek_result)
@@ -170,9 +202,16 @@ class EditorPage(QWidget):
         self.preview = QCheckBox()  # on while playing the final result
         self.timeline = Timeline()
         self.timeline.seek.connect(self.seek)
+        self.timeline.marker_requested.connect(self.add_range)
         self.timeline.edit_started.connect(self.snapshot)
         self.timeline.edited.connect(self.refresh)
         left.addWidget(self.timeline)
+        self.scrollbar = QScrollBar(Qt.Orientation.Horizontal)
+        self.scrollbar.valueChanged.connect(lambda v: self.timeline.set_view(v / 1000))
+        self.timeline.view_changed.connect(self.sync_scrollbar)
+        left.addWidget(self.scrollbar)
+        self.scrollbar.hide()
+
         # Right pane: settings tabs with the process button underneath
         right_pane = QWidget()
         right = QVBoxLayout(right_pane)
@@ -215,6 +254,8 @@ class EditorPage(QWidget):
         upload.addWidget(self.info_label)
         self.preset = combo("Batch preset:", [("Single preset (all videos)", "single"),
                                               ("Custom per video", "custom")], upload)
+        self.split = QCheckBox("Save each kept section as a separate file")
+        mode_tab.addWidget(self.split)
         box = card("", video_tab)
         self.video_codec = combo("Video codec:", [
             ("H.264 (AVC)", "libx264"), ("H.265 (HEVC)", "libx265"), ("VP8", "libvpx"),
@@ -256,13 +297,22 @@ class EditorPage(QWidget):
         self.job_mode.currentIndexChanged.connect(lambda *_: self.arrange())
         self.arrange()
 
-        for key, slot in (("Space", self.toggle_play), ("A", self.add_range), ("Ctrl+Z", lambda: self.step(False)),
-                          ("Ctrl+Y", lambda: self.step(True)),
-                          ("Left", lambda: self.seek(self.timeline.position - 1)),
-                          ("Right", lambda: self.seek(self.timeline.position + 1))):
-            shortcut = QShortcut(QKeySequence(key), self)
-            shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
-            shortcut.activated.connect(slot)
+        for kind in (QPushButton, QSlider):  # keys always reach the shortcuts
+            for widget in self.findChildren(kind):
+                widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        for keys, slot in (
+                ("Space", self.toggle_play), ("A|M", self.add_range), ("Delete", self.delete_range),
+                ("Ctrl+Z", lambda: self.step(False)), ("Ctrl+Y|Ctrl+Shift+Z", lambda: self.step(True)),
+                ("Left", lambda: self.nudge(-1)), ("Right", lambda: self.nudge(1)),
+                ("Shift+Left", lambda: self.nudge(-10)), ("Shift+Right", lambda: self.nudge(10)),
+                (",", lambda: self.step_frame(True)), (".", lambda: self.step_frame(False)),
+                ("Up", lambda: self.jump(False)), ("Down", lambda: self.jump(True)),
+                ("+|=", lambda: self.timeline.zoom(0.5)), ("-", lambda: self.timeline.zoom(2)),
+                ("0", lambda: self.timeline.fit()), ("S", self.save_frame)):
+            for key in keys.split("|"):
+                shortcut = QShortcut(QKeySequence(key), self)
+                shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                shortcut.activated.connect(slot)
 
     # --- called by the main window ---
     def activate(self) -> None:
@@ -313,6 +363,10 @@ class EditorPage(QWidget):
     def remove_clip(self) -> None:
         row = self.list.currentRow()
         if row >= 0 and self._process is None:
+            if self.clips[row].markers and QMessageBox.question(
+                    self, "Remove clip", "Discard the cuts made on this clip?") \
+                    != QMessageBox.StandardButton.Yes:
+                return
             self.clip = None
             del self.clips[row]
             self.list.takeItem(row)
@@ -353,6 +407,76 @@ class EditorPage(QWidget):
         self.mode.setCurrentIndex(self.mode.findData(clip.mode))
         self.refresh()
         QTimer.singleShot(0, self.open_preview)
+
+    # --- editing tools ---
+    def nudge(self, seconds: float) -> None:
+        self.seek(self.timeline.position + seconds)
+
+    def step_frame(self, backward: bool) -> None:
+        if not self.clip:
+            return
+        if self.controller is not None and self.controller.is_loaded:
+            self.preview.setChecked(False)
+            self.controller.command("frame-back-step" if backward else "frame-step")
+        else:
+            self.nudge((-1 if backward else 1) / (self.clip.info.fps or 30))
+
+    def jump(self, forward: bool) -> None:
+        if not self.clip:
+            return
+        points = [0.0, *self.clip.markers, self.clip.info.duration]
+        here = self.timeline.position
+        found = ([t for t in points if t > here + 0.05] if forward
+                 else [t for t in reversed(points) if t < here - 0.05])
+        if found:
+            self.seek(found[0])
+
+    def select_sections(self, rule) -> None:
+        if self.clip:
+            self.snapshot()
+            self.clip.selected[:] = [rule(on) for on in self.clip.selected]
+            self.refresh()
+
+    def clear_markers(self) -> None:
+        if self.clip and (self.clip.markers or any(self.clip.selected)):
+            self.snapshot()
+            self.clip.restore(([], [False]))
+            self.refresh()
+
+    def save_frame(self) -> None:
+        if not (self.clip and self.controller and self.controller.is_loaded):
+            return
+        source = Path(self.clip.info.path)
+        name = f"{source.stem}_{int(self.timeline.position)}s.png"
+        chosen, _ = QFileDialog.getSaveFileName(
+            self, "Save frame", str(source.with_name(name)), "PNG image (*.png)")
+        if chosen:
+            try:
+                self.controller.command("screenshot-to-file",
+                                        str(Path(chosen).with_suffix(".png")), "video")
+            except Exception as exc:
+                QMessageBox.warning(self, "Could not save frame", str(exc))
+
+    def show_help(self) -> None:
+        QMessageBox.information(self, "Editor controls", "\n".join((
+            "Left click: move playhead", "Left double-click: add marker",
+            "Right double-click: select / unselect section", "Drag a marker: move it",
+            "Wheel: zoom    Shift+wheel: scroll", "",
+            "Space: play / pause", "A or M: add marker    Delete: remove marker",
+            "Left / Right: 1 s    with Shift: 10 s", ", and . : one frame",
+            "Up / Down: previous / next marker", "+ and - : zoom    0: fit",
+            "Ctrl+Z / Ctrl+Y: undo / redo", "S: save frame")))
+
+    def sync_scrollbar(self) -> None:
+        t = self.timeline
+        limit = int(max(0.0, t.duration - t.span) * 1000)
+        self.scrollbar.blockSignals(True)
+        self.scrollbar.setRange(0, limit)
+        self.scrollbar.setPageStep(int(t.span * 1000))
+        self.scrollbar.setSingleStep(max(1, int(t.span * 50)))
+        self.scrollbar.setValue(int(t.start * 1000))
+        self.scrollbar.blockSignals(False)
+        self.scrollbar.setVisible(limit > 0)
 
     # --- preview ---
     def open_preview(self) -> None:
@@ -467,6 +591,7 @@ class EditorPage(QWidget):
 
     def show_position(self, position: float) -> None:
         self.timeline.position = position
+        self.timeline.follow()
         self.timeline.update()
         if not self.seek_bar.isSliderDown():
             self.seek_bar.setValue(int(position / self.clip.info.duration * 10000))
@@ -478,11 +603,12 @@ class EditorPage(QWidget):
             self.clip.undo.append(self.clip.state())
             self.clip.redo.clear()
 
-    def add_range(self) -> None:
-        """Place a marker at the playhead, splitting that section in two."""
+    def add_range(self, at: float | None = None) -> None:
+        """Place a marker (default: at the playhead), splitting that section in two."""
         if not self.clip:
             return
-        at, markers = self.timeline.position, self.clip.markers
+        at = self.timeline.position if at is None else at
+        markers = self.clip.markers
         if any(abs(at - t) < GAP for t in (0.0, *markers, self.clip.info.duration)):
             return
         self.snapshot()
@@ -536,7 +662,8 @@ class EditorPage(QWidget):
     def refresh(self, final: str = "--") -> None:
         info = self.clip.info
         kept = sum(b - a for a, b in self.clip.segments())
-        size = Path(info.path).stat().st_size / 1048576
+        source = Path(info.path)
+        size = source.stat().st_size / 1048576 if source.is_file() else 0.0
         ratio = size * kept / info.duration
         mode = self.compress.currentData()
         estimate = {"copy": f"{ratio:.1f} MB", "size": f"{self.value.value():.1f} MB"}.get(mode, "--")
@@ -578,8 +705,28 @@ class EditorPage(QWidget):
         return Path(chosen).with_suffix(f".{ext}") if chosen else None
 
     def export_one(self) -> None:
-        if self.clip and (target := self.ask_output(self.clip, "edited")):
+        if not self.clip:
+            return
+        segments = self.clip.segments()
+        if self.split.isChecked() and len(segments) > 1:
+            self.export_sections(segments)
+        elif target := self.ask_output(self.clip, "edited"):
             self.start([([self.clip], target)])
+
+    def export_sections(self, segments) -> None:
+        folder = QFileDialog.getExistingDirectory(self, "Save sections into folder")
+        if not folder:
+            return
+        stem, ext = Path(self.clip.info.path).stem, self.container.currentData()
+        jobs, number = [], 0
+        for segment in segments:
+            number += 1
+            while (target := Path(folder) / f"{stem}_part{number}.{ext}").exists():
+                number += 1
+            part = copy(self.clip)
+            part.segments = lambda piece=segment: [piece]
+            jobs.append(([part], target))
+        self.start(jobs)
 
     def export_merge(self) -> None:
         if len(self.clips) < 2:
@@ -687,7 +834,7 @@ class EditorPage(QWidget):
         self.set_busy(False)
         self.progress.setValue(100)
         if self._count > 1:
-            QMessageBox.information(self, "Batch finished", f"{len(self._done)} videos exported.")
+            QMessageBox.information(self, "Export finished", f"{len(self._done)} files exported.")
         elif QMessageBox.question(self, "Export finished", "Open it in the Player?") \
                 == QMessageBox.StandardButton.Yes:
             self.open_in_player.emit(str(self._done[0]))
