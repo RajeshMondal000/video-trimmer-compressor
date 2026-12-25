@@ -2,7 +2,8 @@
 from __future__ import annotations
 
 import subprocess
-from copy import deepcopy
+import time
+from bisect import bisect
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QSize, Qt, QTimer, Signal
@@ -10,12 +11,14 @@ from PySide6.QtGui import QIcon, QKeySequence, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QListWidgetItem, QScrollArea, QSlider,
     QLabel, QListWidget, QMessageBox, QProgressBar, QPushButton, QSpinBox, QVBoxLayout,
-    QTabWidget, QWidget)
+    QSplitter, QTabWidget, QWidget)
 
 from desktop_app.player.mpv_controller import LibMPVController
 from desktop_app.runtime import find_tool
 from desktop_app.services.export import NO_WINDOW, Settings, build_command, kept_segments, probe
-from desktop_app.widgets.timeline import Timeline
+from desktop_app.pages.player_page import SeekSlider, VideoSurface
+from desktop_app.widgets.overlay import ControlsOverlay, icon
+from desktop_app.widgets.timeline import GAP, Timeline
 
 VIDEO_FILTER = "Video files (*.mp4 *.mkv *.mov *.avi *.webm *.m4v *.wmv *.flv *.ts);;All files (*.*)"
 
@@ -39,7 +42,8 @@ QSlider::groove:horizontal { height:6px; background:#2a2f3a; border-radius:3px; 
 QSlider::handle:horizontal { width:14px; margin:-4px 0; border-radius:7px; background:#4ea7ff; }
 QScrollArea { border:0; }
 QTabWidget::pane { border:1px solid #2a2f3a; border-radius:6px; }
-QTabBar::tab { background:#151922; padding:9px 14px; border:0; border-bottom:2px solid transparent; }
+QTabBar::tab { background:#151922; padding:9px 8px; border:0; border-bottom:2px solid transparent; }
+QSplitter::handle:horizontal { background:#2a2f3a; margin:0 3px; }
 QTabBar::tab:selected { border-bottom:2px solid #4ea7ff; font-weight:bold; }
 """
 
@@ -60,8 +64,20 @@ def thumbnail(path: Path) -> QIcon:
 
 class Clip:
     def __init__(self, info) -> None:
-        self.info, self.ranges, self.mode = info, [], "cut"
+        self.info, self.mode = info, "cut"
+        self.markers, self.selected = [], [False]  # one flag per section
         self.undo, self.redo, self.preset = [], [], None
+
+    @property
+    def ranges(self):
+        bounds = [0.0, *self.markers, self.info.duration]
+        return [(bounds[i], bounds[i + 1]) for i, chosen in enumerate(self.selected) if chosen]
+
+    def state(self):
+        return list(self.markers), list(self.selected)
+
+    def restore(self, state) -> None:
+        self.markers[:], self.selected[:] = state
 
     def segments(self):
         return kept_segments(self.info.duration, self.ranges, self.mode)
@@ -109,12 +125,16 @@ class EditorPage(QWidget):
             return widget
 
         root = QVBoxLayout(self)
-        columns = QHBoxLayout()
-        root.addLayout(columns, 1)
+        columns = QSplitter(Qt.Orientation.Horizontal)
+        columns.setChildrenCollapsible(False)
+        columns.setHandleWidth(8)
+        root.addWidget(columns, 1)
 
-        # Left pane: metrics, preview, controls, timeline, clips
-        left = QVBoxLayout()
-        columns.addLayout(left, 155)
+        # Left pane: metrics, preview with overlay controls, cutting
+        left_pane = QWidget()
+        left = QVBoxLayout(left_pane)
+        left.setContentsMargins(0, 0, 0, 0)
+        columns.addWidget(left_pane)
         metrics = QHBoxLayout()
         card("", left).addLayout(metrics)
         self.metrics = []
@@ -123,26 +143,22 @@ class EditorPage(QWidget):
             metrics.addWidget(label, 1)
             self.metrics.append(label)
         button("Add Video", self.add_dialog, metrics)
-        self.surface = QFrame()
+        self.surface = VideoSurface()
         self.surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
         self.surface.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
         self.surface.setStyleSheet("background: black;")
         self.surface.setMinimumSize(420, 260)
+        self.surface.clicked.connect(self.video_clicked)
         left.addWidget(self.surface, 1)
-        player = QHBoxLayout()
-        left.addLayout(player)
-        button("⏯", self.toggle_play, player, "plain")
-        self.time_label = QLabel()
-        player.addWidget(self.time_label)
-        player.addStretch(1)
+        self._clicked_at = 0.0
+        self.build_overlay()
         controls = QHBoxLayout()
         card("", left).addLayout(controls)
         button("＋ Add Cut Range", self.add_range, controls)
-        button("-", self.delete_range, controls)
-        button("+", self.add_range, controls)
+        button("Remove Marker", self.delete_range, controls)
         button("↩", lambda: self.step(False), controls)
         button("↪", lambda: self.step(True), controls)
-        self.mode = combo("", [("Cut", "cut"), ("Keep", "keep")], controls)
+        self.mode = combo("", [("Cut selected", "cut"), ("Keep selected", "keep")], controls)
         self.mode.activated.connect(self.change_mode)
         button("▶", self.play_result, controls)
         self.result = QSlider(Qt.Orientation.Horizontal)
@@ -157,19 +173,13 @@ class EditorPage(QWidget):
         self.timeline.edit_started.connect(self.snapshot)
         self.timeline.edited.connect(self.refresh)
         left.addWidget(self.timeline)
-        self.list = QListWidget()
-        self.list.setIconSize(QSize(96, 54))
-        self.list.setDragDropMode(QListWidget.DragDropMode.InternalMove)
-        self.list.currentRowChanged.connect(self.select)
-        self.list.model().rowsMoved.connect(lambda *_: QTimer.singleShot(0, self.reordered))
-        clips = card("Clips", left)
-        clips.addWidget(self.list)
-        clips.addWidget(QLabel("Drag to reorder. Each clip keeps its own cuts."))
-        button("✕ Remove selected", self.remove_clip, clips, "plain")
-
         # Right pane: settings tabs with the process button underneath
-        right = QVBoxLayout()
-        columns.addLayout(right, 90)
+        right_pane = QWidget()
+        right = QVBoxLayout(right_pane)
+        right.setContentsMargins(0, 0, 0, 0)
+        columns.addWidget(right_pane)
+        columns.setStretchFactor(0, 1)
+        columns.setSizes([800, 440])
         tabs = QTabWidget()
         tabs.tabBar().setExpanding(True)
         right.addWidget(tabs, 1)
@@ -183,9 +193,21 @@ class EditorPage(QWidget):
             tabs.addTab(scroll, title)
             return layout
 
-        mode_tab, video_tab, audio_tab, compression_tab = map(
-            page, ("Mode", "Video", "Audio", "Compression"))
-        self.job_mode = combo("Mode:", [("Single video", "single"), ("Batch processing", "batch")], mode_tab)
+        mode_tab, video_tab, audio_tab, compression_tab, merge_tab = map(
+            page, ("Mode", "Video", "Audio", "Compression", "Merge"))
+
+        self.list = QListWidget()
+        self.list.setIconSize(QSize(96, 54))
+        self.list.setDragDropMode(QListWidget.DragDropMode.InternalMove)
+        self.list.currentRowChanged.connect(self.select)
+        self.list.model().rowsMoved.connect(lambda *_: QTimer.singleShot(0, self.reordered))
+        button("＋ Add videos", self.add_dialog, merge_tab)
+        merge_tab.addWidget(self.list, 1)
+        hint = QLabel("Two or more videos are merged in this order. Drag to reorder.")
+        hint.setWordWrap(True)
+        merge_tab.addWidget(hint)
+        button("✕ Remove selected", self.remove_clip, merge_tab, "plain")
+        self.job_mode = combo("Mode:", [("Single / Merge", "single"), ("Batch processing", "batch")], mode_tab)
         upload = card("Upload Video", mode_tab)
         button("Choose Files", self.add_dialog, upload, "plain")
         self.info_label = QLabel("No file chosen")
@@ -297,14 +319,7 @@ class EditorPage(QWidget):
             self.select(self.list.currentRow())
 
     def arrange(self) -> None:
-        """Thumbnail strip for single/merge, vertical list for batch."""
-        batch = self.job_mode.currentData() == "batch"
-        self.list.setViewMode(QListWidget.ViewMode.ListMode if batch
-                              else QListWidget.ViewMode.IconMode)
-        self.list.setDragDropMode(QListWidget.DragDropMode.InternalMove)
-        self.list.setWrapping(False)
-        self.list.setMaximumHeight(320 if batch else 110)
-        self.preset.setEnabled(batch)
+        self.preset.setEnabled(self.job_mode.currentData() == "batch")
 
     def reordered(self) -> None:
         self.clips = [self.list.item(i).data(Qt.ItemDataRole.UserRole)
@@ -329,12 +344,12 @@ class EditorPage(QWidget):
             self.value.setValue(clip.preset[1])
         self.clip = clip
         if clip is None:
-            self.timeline.set_media(0, [], "cut")
+            self.timeline.set_media(0, [], [False], "cut")
             self.info_label.setText("No file chosen")
             if self.controller is not None:
                 self.controller.stop()
             return
-        self.timeline.set_media(clip.info.duration, clip.ranges, clip.mode)
+        self.timeline.set_media(clip.info.duration, clip.markers, clip.selected, clip.mode)
         self.mode.setCurrentIndex(self.mode.findData(clip.mode))
         self.refresh()
         QTimer.singleShot(0, self.open_preview)
@@ -348,12 +363,73 @@ class EditorPage(QWidget):
                 self.controller = LibMPVController(int(self.surface.winId()), self)
                 self.controller.position_changed.connect(self.on_position)
                 self.controller.file_loaded.connect(self.on_preview_loaded)
+                self.controller.paused_changed.connect(self.on_paused)
+                self.controller.mouse_action.connect(
+                    lambda action: action == "click" and self.video_clicked())
+                self.controller.set_volume(self.volume.value())
                 self.controller.playback_error.connect(
                     lambda text: QMessageBox.warning(self, "Preview failed", text))
             self.controller.open(self.clip.info.path)
         except Exception as exc:
             self._engine_failed = True
             QMessageBox.warning(self, "Preview unavailable", f"{exc}\n\nExport still works.")
+
+    def build_overlay(self) -> None:
+        self.overlay = ControlsOverlay(self, self.surface, lambda: bool(
+            self.controller and self.controller.is_loaded and not self.controller.is_paused))
+        bar = QVBoxLayout(self.overlay)
+        bar.setContentsMargins(12, 24, 12, 6)
+        self.seek_bar = SeekSlider(Qt.Orientation.Horizontal)
+        self.seek_bar.setRange(0, 10000)
+        for signal in (self.seek_bar.sliderMoved, self.seek_bar.sliderReleased):
+            signal.connect(lambda *_: self.clip and self.seek(
+                self.clip.info.duration * self.seek_bar.value() / 10000))
+        bar.addWidget(self.seek_bar)
+        row = QHBoxLayout()
+        bar.addLayout(row)
+
+        def button(slot, image="", text=""):
+            widget = QPushButton(text)
+            if image:
+                widget.setIcon(icon(image))
+                widget.setIconSize(QSize(22, 22))
+            widget.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            widget.clicked.connect(lambda *_: slot())
+            row.addWidget(widget)
+            return widget
+
+        self.play_button = button(self.toggle_play, "play")
+        button(lambda: self.seek(self.timeline.position - 10), text="−10s")
+        button(lambda: self.seek(self.timeline.position + 10), text="+10s")
+        self.mute_button = button(self.toggle_mute, "volume")
+        self.volume = QSlider(Qt.Orientation.Horizontal)
+        self.volume.setRange(0, 100)
+        self.volume.setValue(70)
+        self.volume.setFixedWidth(90)
+        self.volume.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.volume.valueChanged.connect(
+            lambda value: self.controller and self.controller.set_volume(value))
+        row.addWidget(self.volume)
+        self.time_label = QLabel()
+        row.addWidget(self.time_label)
+        row.addStretch(1)
+        self._muted = False
+
+    def toggle_mute(self) -> None:
+        if self.controller is not None:
+            self._muted = not self._muted
+            self.controller.set_muted(self._muted)
+            self.mute_button.setIcon(icon("muted" if self._muted else "volume"))
+
+    def on_paused(self, paused: bool) -> None:
+        self.play_button.setIcon(icon("play" if paused else "pause"))
+        self.overlay.poke()
+
+    def video_clicked(self) -> None:
+        # Qt and libmpv may both report one click; act once.
+        if time.monotonic() - self._clicked_at > 0.15:
+            self._clicked_at = time.monotonic()
+            self.toggle_play()
 
     def on_preview_loaded(self) -> None:
         self.controller.pause()
@@ -392,22 +468,27 @@ class EditorPage(QWidget):
     def show_position(self, position: float) -> None:
         self.timeline.position = position
         self.timeline.update()
+        if not self.seek_bar.isSliderDown():
+            self.seek_bar.setValue(int(position / self.clip.info.duration * 10000))
         self.time_label.setText(f"{clock(position)} / {clock(self.clip.info.duration)}")
 
     # --- cutting ---
     def snapshot(self) -> None:
         if self.clip:
-            self.clip.undo.append(deepcopy(self.clip.ranges))
+            self.clip.undo.append(self.clip.state())
             self.clip.redo.clear()
 
     def add_range(self) -> None:
-        """Add a range at the playhead; drag its handles to adjust."""
+        """Place a marker at the playhead, splitting that section in two."""
         if not self.clip:
             return
-        length = self.clip.info.duration
-        start = min(self.timeline.position, max(0.0, length - 1))
+        at, markers = self.timeline.position, self.clip.markers
+        if any(abs(at - t) < GAP for t in (0.0, *markers, self.clip.info.duration)):
+            return
         self.snapshot()
-        self.clip.ranges.append([start, min(length, start + max(1.0, length * 0.1))])
+        index = bisect(markers, at)
+        markers.insert(index, at)
+        self.clip.selected.insert(index, self.clip.selected[index])
         self.refresh()
 
     def play_result(self) -> None:
@@ -428,22 +509,23 @@ class EditorPage(QWidget):
             left -= b - a
 
     def delete_range(self) -> None:
-        """Delete the range under the playhead."""
-        if self.clip:
-            for item in self.clip.ranges:
-                if item[0] <= self.timeline.position <= item[1]:
-                    self.snapshot()
-                    self.clip.ranges.remove(item)
-                    self.refresh()
-                    return
+        """Remove the marker nearest the playhead, joining its two sections."""
+        if not self.clip or not self.clip.markers:
+            return
+        markers, chosen = self.clip.markers, self.clip.selected
+        index = min(range(len(markers)), key=lambda i: abs(markers[i] - self.timeline.position))
+        self.snapshot()
+        del markers[index]
+        chosen[index:index + 2] = [chosen[index] or chosen[index + 1]]
+        self.refresh()
 
     def step(self, redo: bool) -> None:
         if not self.clip:
             return
         source, target = (self.clip.redo, self.clip.undo) if redo else (self.clip.undo, self.clip.redo)
         if source:
-            target.append(deepcopy(self.clip.ranges))
-            self.clip.ranges[:] = source.pop()
+            target.append(self.clip.state())
+            self.clip.restore(source.pop())
             self.refresh()
 
     def change_mode(self) -> None:
@@ -523,6 +605,14 @@ class EditorPage(QWidget):
     def start(self, jobs) -> None:
         if self._process is not None:
             return
+        for clips, _ in jobs:
+            for c in clips:
+                unselected = c.mode == "keep" and c.markers and not any(c.selected)
+                if unselected or not c.segments():
+                    QMessageBox.warning(
+                        self, "Nothing to export",
+                        f"{Path(c.info.path).name}: double-click the sections to keep or cut.")
+                    return
         sources = {Path(c.info.path).resolve() for c in self.clips}
         if any(target.resolve() in sources for _, target in jobs):
             QMessageBox.warning(self, "Choose another name", "Source videos are never overwritten.")
