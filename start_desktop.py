@@ -4,6 +4,8 @@ from __future__ import annotations
 import logging
 import subprocess
 import sys
+import tempfile
+import time
 import traceback
 from pathlib import Path
 
@@ -34,6 +36,25 @@ def setup_logging() -> None:
     sys.excepthook = report
 
 
+def play_test_clip(mpv, ffmpeg) -> None:
+    """Decode a real file with the bundled libmpv."""
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
+        clip = str(Path(folder) / "test.mp4")
+        subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i", "testsrc=d=5",
+                        "-c:v", "mpeg4", clip], check=True, capture_output=True,
+                       stdin=subprocess.DEVNULL, timeout=60)
+        player = mpv.MPV(vo="null", ao="null")
+        try:
+            player.play(clip)
+            deadline = time.monotonic() + 20
+            while (player.time_pos or 0) < 0.5:
+                if time.monotonic() > deadline:
+                    raise RuntimeError("libmpv did not play the test clip")
+                time.sleep(0.1)
+        finally:
+            player.terminate()
+
+
 def self_test() -> int:
     """Used by build.py: are the bundled FFmpeg and libmpv usable?"""
     try:
@@ -44,7 +65,7 @@ def self_test() -> int:
             subprocess.run([tool, "-version"], check=True, capture_output=True,
                            stdin=subprocess.DEVNULL)
         from desktop_app.player.mpv_runtime import load_mpv_module
-        load_mpv_module()
+        play_test_clip(load_mpv_module(), find_tool("ffmpeg"))
     except Exception:
         logging.exception("Self-test failed")
         return 1

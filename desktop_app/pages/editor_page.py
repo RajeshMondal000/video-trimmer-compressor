@@ -1,7 +1,6 @@
 """Native video editor: libmpv preview, cut timeline and FFmpeg export."""
 from __future__ import annotations
 
-import subprocess
 import time
 from bisect import bisect
 from copy import copy
@@ -19,6 +18,7 @@ from desktop_app.player.mpv_controller import LibMPVController
 from desktop_app.runtime import data_dir, find_tool
 from desktop_app.services.projects import load_slots, save_slot
 from desktop_app.widgets.resources import ResourcePanel
+from desktop_app.services.ingest import MediaIngestion
 from desktop_app.services.export import NO_WINDOW, Settings, build_command, kept_segments, probe
 from desktop_app.pages.player_page import SeekSlider, VideoSurface
 from desktop_app.widgets.overlay import ControlsOverlay, icon
@@ -51,20 +51,6 @@ QSplitter::handle:horizontal { background:#2a2f3a; margin:0 3px; }
 QPushButton::menu-indicator { image:none; }
 QTabBar::tab:selected { border-bottom:2px solid #4ea7ff; font-weight:bold; }
 """
-
-
-def thumbnail(path: Path) -> QIcon:
-    """First-second frame as an icon; an empty icon if it cannot be made."""
-    image = QPixmap()
-    try:
-        result = subprocess.run(
-            [find_tool("ffmpeg"), "-v", "error", "-ss", "1", "-i", str(path), "-frames:v", "1",
-             "-vf", "scale=192:-2", "-f", "image2pipe", "-c:v", "png", "-"],
-            capture_output=True, stdin=subprocess.DEVNULL, timeout=10, creationflags=NO_WINDOW)
-        image.loadFromData(result.stdout)
-    except (OSError, TypeError, subprocess.SubprocessError):
-        pass
-    return QIcon(image)
 
 
 class Clip:
@@ -130,6 +116,20 @@ class EditorPage(QWidget):
             return widget
 
         root = QVBoxLayout(self)
+        self.ingest = MediaIngestion(self)
+        self._after_load, self._load_errors = [], []
+        self.ingest.loaded.connect(self.media_loaded)
+        self.ingest.failed.connect(lambda p, e: self._load_errors.append(f"{p.name}: {e}"))
+        self.ingest.progress.connect(self.media_progress)
+        self.ingest.idle.connect(self.media_idle)
+        self.loading_row = QWidget()
+        row = QHBoxLayout(self.loading_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.loading = QLabel()
+        row.addWidget(self.loading, 1)
+        button("Cancel loading", self.cancel_loading, row, "plain")
+        self.loading_row.hide()
+        root.addWidget(self.loading_row)
         columns = QSplitter(Qt.Orientation.Horizontal)
         columns.setChildrenCollapsible(False)
         columns.setHandleWidth(8)
@@ -240,12 +240,15 @@ class EditorPage(QWidget):
             scroll = QScrollArea()
             scroll.setWidgetResizable(True)
             scroll.setWidget(content)
+            scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             tabs.addTab(scroll, title)
             return layout
 
         mode_tab, video_tab, audio_tab, compression_tab, merge_tab = map(
             page, ("Mode", "Video", "Audio", "Compression", "Merge"))
         tabs.addTab(ResourcePanel(), "Usage")
+        tabs.tabBar().ensurePolished()
+        right_pane.setMinimumWidth(max(440, tabs.tabBar().sizeHint().width() + 16))
 
         self.list = QListWidget()
         self.list.setIconSize(QSize(96, 54))
@@ -266,7 +269,7 @@ class EditorPage(QWidget):
         upload.addWidget(self.info_label)
         self.preset = combo("Batch preset:", [("Single preset (all videos)", "single"),
                                               ("Custom per video", "custom")], upload)
-        self.split = QCheckBox("Save each kept section as a separate file")
+        self.split = QCheckBox("Save kept sections as separate files")
         mode_tab.addWidget(self.split)
         box = card("", video_tab)
         self.video_codec = combo("Video codec:", [
@@ -339,6 +342,7 @@ class EditorPage(QWidget):
 
     def shutdown(self) -> None:
         self.cancel()
+        self.ingest.shutdown()
         if self.controller is not None:
             self.controller.close()
             self.controller = None
@@ -428,12 +432,16 @@ class EditorPage(QWidget):
                 self, "Open project", "Replace the clips now in the editor?") \
                 != QMessageBox.StandardButton.Yes:
             return
+        self.cancel_loading()
         self.clip = None
         self.clips.clear()
         self.list.clear()
         saved = {c["path"]: c for c in project["clips"]}
         missing = [p for p in saved if not Path(p).is_file()]
-        self.add_files([p for p in saved if p not in missing])
+        self.add_files([p for p in saved if p not in missing],
+                       lambda: self.apply_project(slot, project, saved, missing))
+
+    def apply_project(self, slot, project, saved, missing) -> None:
         for clip in self.clips:
             data = saved.get(str(clip.info.path), {})
             markers = [t for t in data.get("markers", []) if 0 < t < clip.info.duration]
@@ -466,24 +474,48 @@ class EditorPage(QWidget):
         paths, _ = QFileDialog.getOpenFileNames(self, "Add videos", "", VIDEO_FILTER)
         self.add_files(paths)
 
-    def add_files(self, paths) -> None:
-        row = -1
+    def add_files(self, paths, done=None) -> None:
+        """Queue videos for background loading; `done` runs when all are in."""
+        if done:
+            self._after_load.append(done)
+        known = [Path(c.info.path) for c in self.clips]
+        fresh = []
         for path in map(Path, paths):
-            known = [Path(c.info.path) for c in self.clips]
             if path in known:
-                row = known.index(path)
-                continue
-            try:
-                self.clips.append(Clip(probe(path)))
-            except Exception as exc:
-                QMessageBox.warning(self, "Could not add video", str(exc))
-                continue
-            item = QListWidgetItem(thumbnail(path), path.name)
-            item.setData(Qt.ItemDataRole.UserRole, self.clips[-1])
-            self.list.addItem(item)
-            row = len(self.clips) - 1
-        if row >= 0:
-            self.list.setCurrentRow(row)
+                self.list.setCurrentRow(known.index(path))
+            elif path not in fresh and path not in self.ingest.pending():
+                fresh.append(path)
+        self.ingest.add(fresh)
+
+    def media_loaded(self, path, info, data) -> None:
+        image = QPixmap()
+        image.loadFromData(data)
+        self.clips.append(Clip(info))
+        item = QListWidgetItem(QIcon(image), path.name)
+        item.setData(Qt.ItemDataRole.UserRole, self.clips[-1])
+        self.list.addItem(item)
+        if self.list.currentRow() < 0:
+            self.list.setCurrentRow(len(self.clips) - 1)
+
+    def media_progress(self, done: int, total: int) -> None:
+        self.loading.setText(f"Loading videos… {done} of {total}")
+        self.loading_row.setVisible(done < total)
+        for widget in (*self.export_buttons, self.project_button):
+            widget.setEnabled(done == total and self._process is None)
+
+    def media_idle(self) -> None:
+        errors, self._load_errors = self._load_errors, []
+        callbacks, self._after_load = self._after_load, []
+        for callback in callbacks:
+            callback()
+        if errors:
+            QMessageBox.warning(self, "Some videos could not be added", "\n".join(errors))
+
+    def cancel_loading(self) -> None:
+        self.ingest.cancel()
+        self._after_load.clear()
+        self._load_errors.clear()
+        self.media_progress(0, 0)
 
     def remove_clip(self) -> None:
         row = self.list.currentRow()

@@ -3,10 +3,11 @@ from __future__ import annotations
 
 import ctypes
 import os
-from collections import defaultdict
+from collections import defaultdict, deque
 
-from PySide6.QtCore import QTimer
-from PySide6.QtWidgets import QLabel, QProgressBar, QVBoxLayout, QWidget
+from PySide6.QtCore import QPointF, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
+from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 try:
     import psutil
@@ -67,14 +68,49 @@ class GpuCounter:
                               for i in range(count.value) if items[i].value.status in (0, 1))
 
 
+class Graph(QWidget):
+    """Task Manager style plot of the last 60 samples (0-100%)."""
+
+    def __init__(self, color: str) -> None:
+        super().__init__()
+        self.color, self.values = QColor(color), deque(maxlen=60)
+        self.setMinimumHeight(90)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        w, h = self.width() - 1, self.height() - 1
+        painter.setPen(QColor("#2a2f3a"))
+        for i in range(1, 4):
+            painter.drawLine(0, h * i // 4, w, h * i // 4)
+        for i in range(1, 6):
+            painter.drawLine(w * i // 6, 0, w * i // 6, h)
+        if len(self.values) > 1:
+            first = 60 - len(self.values)  # newest sample sits at the right edge
+            points = [QPointF(w * (first + i) / 59, h - h * v / 100)
+                      for i, v in enumerate(self.values)]
+            fill = QColor(self.color)
+            fill.setAlpha(60)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(fill)
+            painter.drawPolygon(QPolygonF(
+                [QPointF(points[0].x(), h), *points, QPointF(w, h)]))
+            painter.setPen(QPen(self.color, 1.5))
+            painter.drawPolyline(QPolygonF(points))
+        painter.setPen(self.color)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRect(0, 0, w, h)
+
+
 class ResourcePanel(QWidget):
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
         layout = QVBoxLayout(self)
         self.bars = {}
-        for key, title in (("cpu", "CPU (whole computer)"), ("ram", "RAM (whole computer)"),
-                           ("gpu", "GPU (busiest engine)")):
-            label, bar = QLabel(title), QProgressBar()
+        for key, title, color in (("cpu", "CPU (whole computer)", "#4ea7ff"),
+                                  ("ram", "RAM (whole computer)", "#b57edc"),
+                                  ("gpu", "GPU (busiest engine)", "#2fbf71")):
+            label, bar = QLabel(title), Graph(color)
             layout.addWidget(label)
             layout.addWidget(bar)
             self.bars[key] = (title, label, bar)
@@ -93,6 +129,8 @@ class ResourcePanel(QWidget):
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
         self._gpu = self._gpu or GpuCounter()
+        for _, _, graph in self.bars.values():
+            graph.values.clear()  # no samples were taken while hidden
         self.sample()
         self._timer.start(1000)
 
@@ -102,8 +140,11 @@ class ResourcePanel(QWidget):
 
     def _set(self, key: str, percent: float | None, detail: str = "") -> None:
         title, label, bar = self.bars[key]
-        label.setText(f"{title}  {detail}" if percent is not None else f"{title}  not available")
-        bar.setValue(int(percent or 0))
+        label.setText(f"{title}  {percent:.0f}%  {detail}" if percent is not None
+                      else f"{title}  not available")
+        if percent is not None:
+            bar.values.append(min(100.0, percent))
+            bar.update()
 
     def sample(self) -> None:
         self._set("gpu", self._gpu.read() if self._gpu else None)
