@@ -20,6 +20,52 @@ class MediaInfo:
     fps: float
     has_audio: bool
     audio_kbps: int = 128
+    details: tuple = ()      # (section, ((label, value), ...))
+
+
+def describe(data: dict) -> tuple:
+    """Readable facts from ffprobe output; unknown values are left out."""
+    def rows(*pairs):
+        return tuple((k, str(v)) for k, v in pairs if v not in (None, "", "unknown", "N/A", "0/0"))
+
+    def rate(value):
+        return f"{int(value) / 1000:,.0f} kb/s" if str(value).isdigit() else None
+
+    box = data.get("format", {})
+    sections = [("File", rows(("Format", box.get("format_long_name")),
+                              ("Overall bitrate", rate(box.get("bit_rate")))))]
+    for s in data.get("streams", []):
+        kind, tags = s.get("codec_type"), s.get("tags", {})
+        if s.get("disposition", {}).get("attached_pic"):
+            continue
+        common = [("Codec", s.get("codec_long_name") or s.get("codec_name")),
+                  ("Profile", s.get("profile")), ("Bitrate", rate(s.get("bit_rate"))),
+                  ("Language", tags.get("language")), ("Title", tags.get("title"))]
+        if kind == "video":
+            common += [("Resolution", f"{s.get('width')}×{s.get('height')}"),
+                       ("Aspect ratio", s.get("display_aspect_ratio")),
+                       ("Frame rate", s.get("avg_frame_rate")),
+                       ("Pixel format", s.get("pix_fmt")), ("Color space", s.get("color_space")),
+                       ("Frames", s.get("nb_frames"))]
+        elif kind == "audio":
+            common += [("Sample rate", f"{s['sample_rate']} Hz" if s.get("sample_rate") else None),
+                       ("Channels", s.get("channels")), ("Layout", s.get("channel_layout"))]
+        sections.append((f"{str(kind).title()} stream {s.get('index', '')}", rows(*common)))
+    return tuple(sections)
+
+
+def estimate_mb(ratio_mb, codec, mode, value, height, source_height) -> float:
+    """Rough output size, using the factors of the original web editor."""
+    if mode == "copy":
+        return ratio_mb
+    if mode == "size":
+        return float(value)
+    factor = {"libx265": 0.6, "libvpx-vp9": 0.6, "libaom-av1": 0.5, "libvpx": 1.15,
+              "prores_ks": 6.0, "dnxhd": 4.5}.get(codec, 1.0)
+    if height:
+        factor *= max(0.2, min(1.5, height / source_height))
+    quality = value / 100 if mode == "quality" else 0.5 ** ((value - 22) / 6)
+    return ratio_mb * factor * max(0.1, min(2.0, quality))
 
 
 @dataclass
@@ -62,7 +108,7 @@ def probe(path) -> MediaInfo:
     rate = next((int(s["bit_rate"]) // 1000 for s in streams
                  if s.get("codec_type") == "audio" and s.get("bit_rate", "").isdigit()), 128)
     return MediaInfo(str(path), duration, width, height, fps if 0 < fps <= 240 else 30,
-                     any(s.get("codec_type") == "audio" for s in streams), max(32, min(512, rate)))
+                     any(s.get("codec_type") == "audio" for s in streams), max(32, min(512, rate)), describe(data))
 
 
 def kept_segments(duration: float, ranges, mode: str = "cut") -> list[tuple[float, float]]:

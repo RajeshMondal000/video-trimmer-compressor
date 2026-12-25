@@ -193,7 +193,8 @@ class MainWindow(QMainWindow):
         page = self.stack.currentWidget()
         for action in self.menuBar().actions():  # menus belong to the player only
             action.setVisible(page is self.player_page)
-        self.menuBar().setVisible(page is not self.home_page and not self.isFullScreen())
+        self.menuBar().setVisible(page not in (self.home_page, self.editor_page)
+                                  and not self.isFullScreen())  # the editor has its own bar
         self.switch_button.setText("▶  Player" if page is self.editor_page else "✂  Edit video")
 
     def _switch_page(self) -> None:

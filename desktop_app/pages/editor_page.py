@@ -5,6 +5,9 @@ import time
 from bisect import bisect
 from copy import copy
 from datetime import datetime
+from html import escape
+from datetime import datetime
+from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QSize, Qt, QTimer, Signal
@@ -19,7 +22,7 @@ from desktop_app.runtime import data_dir, find_tool
 from desktop_app.services.projects import load_slots, save_slot
 from desktop_app.widgets.resources import ResourcePanel
 from desktop_app.services.ingest import MediaIngestion
-from desktop_app.services.export import NO_WINDOW, Settings, build_command, kept_segments, probe
+from desktop_app.services.export import NO_WINDOW, Settings, build_command, estimate_mb, kept_segments, probe
 from desktop_app.pages.player_page import SeekSlider, VideoSurface
 from desktop_app.widgets.overlay import ControlsOverlay, icon
 from desktop_app.widgets.timeline import GAP, Timeline
@@ -55,7 +58,7 @@ QTabBar::tab:selected { border-bottom:2px solid #4ea7ff; font-weight:bold; }
 
 class Clip:
     def __init__(self, info) -> None:
-        self.info, self.mode = info, "cut"
+        self.info, self.mode = info, "keep"
         self.markers, self.selected = [], [False]  # one flag per section
         self.undo, self.redo, self.preset = [], [], None
 
@@ -129,7 +132,6 @@ class EditorPage(QWidget):
         row.addWidget(self.loading, 1)
         button("Cancel loading", self.cancel_loading, row, "plain")
         self.loading_row.hide()
-        root.addWidget(self.loading_row)
         columns = QSplitter(Qt.Orientation.Horizontal)
         columns.setChildrenCollapsible(False)
         columns.setHandleWidth(8)
@@ -140,20 +142,19 @@ class EditorPage(QWidget):
         left = QVBoxLayout(left_pane)
         left.setContentsMargins(0, 0, 0, 0)
         columns.addWidget(left_pane)
-        metrics = QHBoxLayout()
-        card("", left).addLayout(metrics)
-        self.metrics = []
-        for _ in range(5):
-            label = QLabel()
-            metrics.addWidget(label, 1)
-            self.metrics.append(label)
-        button("Add Video", self.add_dialog, metrics)
+        bar = QHBoxLayout()
+        left.addLayout(bar)
+        button("⌂  Home", self.home_requested.emit, bar, "plain")
+        button("▶  Player", self.player_requested.emit, bar)
+        bar.addStretch(1)
+        button("Add Video", self.add_dialog, bar)
         self.project_button = QPushButton("Project ▾")
         self.project_button.setObjectName("blue")
         projects = QMenu(self.project_button)
         projects.aboutToShow.connect(lambda: self.fill_project_menu(projects))
         self.project_button.setMenu(projects)
-        metrics.addWidget(self.project_button)
+        bar.addWidget(self.project_button)
+        left.addWidget(self.loading_row)
         self._slot: int | None = None
         self.project_file = data_dir() / "projects.json"
         self.surface = VideoSurface()
@@ -201,7 +202,7 @@ class EditorPage(QWidget):
 
         controls = QHBoxLayout()
         box.addLayout(controls)
-        self.mode = combo("", [("Cut selected", "cut"), ("Keep selected", "keep")], controls)
+        self.mode = combo("", [("Keep selected", "keep"), ("Cut selected", "cut")], controls)
         self.mode.activated.connect(self.change_mode)
         button("▶ Preview result", self.play_result, controls)
         self.result = QSlider(Qt.Orientation.Horizontal)
@@ -244,8 +245,8 @@ class EditorPage(QWidget):
             tabs.addTab(scroll, title)
             return layout
 
-        mode_tab, video_tab, audio_tab, compression_tab, merge_tab = map(
-            page, ("Mode", "Video", "Audio", "Compression", "Merge"))
+        mode_tab, info_tab, video_tab, audio_tab, compression_tab, merge_tab = map(
+            page, ("Mode", "Info", "Video", "Audio", "Compression", "Merge"))
         tabs.addTab(ResourcePanel(), "Usage")
         tabs.tabBar().ensurePolished()
         right_pane.setMinimumWidth(max(440, tabs.tabBar().sizeHint().width() + 16))
@@ -261,6 +262,12 @@ class EditorPage(QWidget):
         hint.setWordWrap(True)
         merge_tab.addWidget(hint)
         button("✕ Remove selected", self.remove_clip, merge_tab, "plain")
+        self.details = QLabel("No video selected")
+        self.details.setWordWrap(True)
+        self.details.setTextFormat(Qt.TextFormat.RichText)
+        self.details.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        info_tab.addWidget(self.details)
+        info_tab.addStretch(1)
         self.job_mode = combo("Mode:", [("Single / Merge", "single"), ("Batch processing", "batch")], mode_tab)
         upload = card("Upload Video", mode_tab)
         button("Choose Files", self.add_dialog, upload, "plain")
@@ -302,6 +309,8 @@ class EditorPage(QWidget):
         for widget in (self.compress, self.value):
             signal = widget.valueChanged if widget is self.value else widget.currentIndexChanged
             signal.connect(lambda *_: self.clip and self.refresh())
+        for widget in (self.video_codec, self.resolution):
+            widget.currentIndexChanged.connect(lambda *_: self.clip and self.refresh())
         for layout in (mode_tab, video_tab, audio_tab, compression_tab):
             layout.addStretch(1)
         self.export_buttons = [button("Process Video", self.process, right)]
@@ -557,6 +566,7 @@ class EditorPage(QWidget):
         if clip is None:
             self.timeline.set_media(0, [], [False], "cut")
             self.info_label.setText("No file chosen")
+            self.details.setText("No video selected")
             if self.controller is not None:
                 self.controller.stop()
             return
@@ -822,12 +832,28 @@ class EditorPage(QWidget):
         source = Path(info.path)
         size = source.stat().st_size / 1048576 if source.is_file() else 0.0
         ratio = size * kept / info.duration
-        mode = self.compress.currentData()
-        estimate = {"copy": f"{ratio:.1f} MB", "size": f"{self.value.value():.1f} MB"}.get(mode, "--")
-        for label, title, text in zip(self.metrics, (
-                "Original Size", "Len-Ratio Est", "Compression Est", "Final Duration", "Final Size"),
-                (f"{size:.1f} MB", f"{ratio:.1f} MB", estimate, clock(kept)[:8], final)):
-            label.setText(f"<b>{title}:</b><br>{text}")
+        estimate = estimate_mb(ratio, self.video_codec.currentData(), self.compress.currentData(),
+                               self.value.value(), self.resolution.currentData(), info.height)
+        modified = (datetime.fromtimestamp(source.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
+                    if source.is_file() else "--")
+        sections = (
+            ("Estimates", (("Original size", f"{size:.1f} MB"), ("Len-ratio est.", f"{ratio:.1f} MB"),
+                           ("After compression", f"≈ {estimate:.1f} MB"),
+                           ("Final duration", clock(kept)), ("Final size", final))),
+            ("Source", (("Name", source.name), ("Folder", str(source.parent)),
+                        ("Duration", clock(info.duration)), ("Modified", modified))),
+            *info.details)
+
+        def safe(text):  # let long names and paths wrap
+            text = escape(text)
+            for mark in ("\\", "_", "."):
+                text = text.replace(mark, mark + "&#8203;")
+            return text
+
+        self.details.setText("".join(
+            f"<p><b>{title}</b></p><table cellpadding='2'>" + "".join(
+                f"<tr><td style='color:#9aa4b8'>{k}&nbsp;&nbsp;</td><td>{safe(v)}</td></tr>"
+                for k, v in rows) + "</table>" for title, rows in sections))
         self.info_label.setText(f"{Path(info.path).name}\n{info.width}×{info.height}")
         self.result_label.setText(clock(kept)[:8])
         self.timeline.update()
