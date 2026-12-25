@@ -1,12 +1,14 @@
 """Player page backed by the reusable libmpv controller."""
 from __future__ import annotations
 
+import time
 from pathlib import Path
 from typing import Any
 
 from PySide6.QtCore import QProcess, QSignalBlocker, QSize, QStandardPaths, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
+    QApplication,
     QComboBox,
     QFileDialog,
     QFrame,
@@ -63,7 +65,12 @@ class SeekSlider(QSlider):
 class VideoSurface(QFrame):
     """Mouse handling for when libmpv has no video window over the frame."""
 
+    clicked = Signal()
     double_clicked = Signal()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.clicked.emit()
 
     def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
@@ -113,10 +120,16 @@ class PlayerPage(QWidget):
         self._redraw.timeout.connect(self._refresh_playlist)
 
         root = self._root = QHBoxLayout(self)
-        root.setContentsMargins(0, 0, 0, 0)
+        root.setContentsMargins(0, 0, 0, 8)
         root.setSpacing(0)
         self.video_surface = VideoSurface()
-        self.video_surface.double_clicked.connect(self.fullscreen_requested.emit)
+        # A single click waits briefly, so a double click does not also pause.
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.timeout.connect(self._click_play_pause)
+        self._double_clicked_at = 0.0
+        self.video_surface.clicked.connect(self._video_clicked)
+        self.video_surface.double_clicked.connect(self._video_double_clicked)
         self.video_surface.setObjectName("videoSurface")
         self.video_surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow, True)
         self.video_surface.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors, True)
@@ -214,6 +227,7 @@ class PlayerPage(QWidget):
         self._set_media_controls_enabled(False)
 
         self.playlist_button.toggled.connect(self.panel.setVisible)
+        self.panel.close_requested.connect(lambda: self.playlist_button.setChecked(False))
         self.panel.play_requested.connect(lambda i: self._play_item(self.playlist.select(i)))
         self.panel.remove_requested.connect(self._remove_items)
         self.panel.reorder_requested.connect(self._reorder_items)
@@ -850,6 +864,7 @@ class PlayerPage(QWidget):
     # --- fullscreen and context menu ---
     def set_fullscreen(self, enabled: bool) -> None:
         self.panel.setVisible(not enabled and self.playlist_button.isChecked())
+        self._root.setContentsMargins(0, 0, 0, 0 if enabled else 8)
         self.video_surface.setProperty("fullscreen", enabled)
         self.video_surface.style().unpolish(self.video_surface)
         self.video_surface.style().polish(self.video_surface)
@@ -859,12 +874,26 @@ class PlayerPage(QWidget):
         self.window().activateWindow()
         self.setFocus()
         self.overlay.poke()
-        if action == "click" and self.current_file:
-            self.toggle_play()
+        if action == "click":
+            self._video_clicked()
         elif action == "fullscreen":
-            self.fullscreen_requested.emit()
+            self._video_double_clicked()
         elif action == "context":
             self._show_context_menu()
+
+    def _video_clicked(self) -> None:
+        interval = QApplication.doubleClickInterval()
+        if (time.monotonic() - self._double_clicked_at) * 1000 > interval:
+            self._click_timer.start(interval)
+
+    def _video_double_clicked(self) -> None:
+        self._click_timer.stop()
+        self._double_clicked_at = time.monotonic()
+        self.fullscreen_requested.emit()
+
+    def _click_play_pause(self) -> None:
+        if self.current_file:
+            self.toggle_play()
 
     def _set_seek_step(self, seconds: int) -> None:
         self._seek_step = seconds
@@ -993,6 +1022,8 @@ class PlayerPage(QWidget):
 
     def shutdown(self) -> None:
         self._shut_down = True
+        self._click_timer.stop()
+        self.panel.shutdown()
         self._watch_timer.stop()
         self._redraw.stop()
         self.tracker.end()

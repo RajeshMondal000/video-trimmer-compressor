@@ -1,8 +1,10 @@
 """Main desktop window and application navigation."""
 from __future__ import annotations
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QAction, QKeySequence
-from PySide6.QtWidgets import QApplication, QMainWindow, QMessageBox, QStackedWidget
+from PySide6.QtWidgets import (QApplication, QHBoxLayout, QMainWindow, QMessageBox, QPushButton,
+                               QStackedWidget, QWidget)
 
 from desktop_app.pages.editor_page import EditorPage
 from desktop_app.pages.home_page import HomePage
@@ -39,6 +41,7 @@ class MainWindow(QMainWindow):
 
         self._was_maximized = False
         self._create_menus()
+        self._create_nav_buttons()
         self.player_page.preferences_changed.connect(self.apply_theme)
         self.apply_theme()
         geometry = self.player_page.preferences.blob("geometry")
@@ -148,6 +151,40 @@ class MainWindow(QMainWindow):
 
         menu = bar.addMenu("&Help")
         add(menu, "About", self.show_about, player=False)
+
+    def _create_nav_buttons(self) -> None:
+        """Home at the left of the menu bar, Edit / Player at the right."""
+        def make(corner, colour, slot):
+            holder = QWidget(self.menuBar())
+            row = QHBoxLayout(holder)
+            row.setContentsMargins(4, 2, 4, 2)
+            button = QPushButton()
+            button.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setStyleSheet(
+                f"QPushButton {{ background: {colour}; color: white; border: none;"
+                " border-radius: 13px; padding: 4px 16px; min-height: 18px; font-weight: 600; }"
+                "QPushButton:hover { background: #4a86e8; }")
+            button.clicked.connect(lambda _=False: slot())
+            row.addWidget(button)
+            self.menuBar().setCornerWidget(holder, corner)
+            return button
+
+        self.home_button = make(Qt.Corner.TopLeftCorner, "#303a4a", self.show_home)
+        self.home_button.setText("⌂  Home")
+        self.switch_button = make(Qt.Corner.TopRightCorner, "#2563c7", self._switch_page)
+        self.stack.currentChanged.connect(lambda _: self._update_nav())
+        self._update_nav()
+
+    def _update_nav(self) -> None:
+        page = self.stack.currentWidget()
+        self.switch_button.setText("▶  Player" if page is self.editor_page else "✂  Edit video")
+
+    def _switch_page(self) -> None:
+        if self.stack.currentWidget() is self.editor_page:
+            self.show_player()
+        else:
+            self.edit_current()
 
     def apply_theme(self) -> None:
         QApplication.instance().setStyleSheet(

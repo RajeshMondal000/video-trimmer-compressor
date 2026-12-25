@@ -106,11 +106,6 @@ class EditorPage(QWidget):
             return widget
 
         root = QVBoxLayout(self)
-        nav = QHBoxLayout()
-        root.addLayout(nav)
-        button("Home", self.home_requested.emit, nav, "plain")
-        button("Back to Player", self.player_requested.emit, nav, "plain")
-        nav.addStretch(1)
         columns = QHBoxLayout()
         root.addLayout(columns, 1)
 
