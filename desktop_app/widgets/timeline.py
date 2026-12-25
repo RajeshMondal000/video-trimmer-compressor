@@ -92,9 +92,8 @@ class Timeline(QWidget):
             n += 1
         bounds = [0.0, *self.markers, self.duration]
         for i, chosen in enumerate(self.selected):
-            removed = chosen if self.mode == "cut" else any(self.selected) and not chosen
             box = QRectF(self._x(bounds[i]), 30, self._x(bounds[i + 1]) - self._x(bounds[i]), 30)
-            p.fillRect(box, QColor("#5a2a32" if removed else "#2aa7b8"))
+            p.fillRect(box, QColor("#2fa84f" if chosen else "#3a404b"))
             if chosen:
                 p.setPen(QPen(QColor("#ffffff"), 2))
                 p.setBrush(Qt.BrushStyle.NoBrush)
@@ -106,8 +105,8 @@ class Timeline(QWidget):
         p.fillRect(QRectF(self._x(self.position) - 1, 18, 2, 50), QColor("#f5c542"))
         p.setPen(QColor("#8b95a5"))
         p.drawText(QRectF(0, 76, self.width(), 18), Qt.AlignmentFlag.AlignCenter,
-                   "Left double-click: add marker  ·  Right double-click: select section"
-                   "  ·  Wheel: zoom")
+                   f"Green = selected ({'will be removed' if self.mode == 'cut' else 'will be kept'})"
+                   "  ·  Left double-click: marker  ·  Right double-click: select")
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() != Qt.MouseButton.LeftButton:

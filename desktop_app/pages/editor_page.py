@@ -5,6 +5,7 @@ import subprocess
 import time
 from bisect import bisect
 from copy import copy
+from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QSize, Qt, QTimer, Signal
@@ -15,7 +16,9 @@ from PySide6.QtWidgets import (
     QSplitter, QTabWidget, QWidget)
 
 from desktop_app.player.mpv_controller import LibMPVController
-from desktop_app.runtime import find_tool
+from desktop_app.runtime import data_dir, find_tool
+from desktop_app.services.projects import load_slots, save_slot
+from desktop_app.widgets.resources import ResourcePanel
 from desktop_app.services.export import NO_WINDOW, Settings, build_command, kept_segments, probe
 from desktop_app.pages.player_page import SeekSlider, VideoSurface
 from desktop_app.widgets.overlay import ControlsOverlay, icon
@@ -43,7 +46,7 @@ QSlider::groove:horizontal { height:6px; background:#2a2f3a; border-radius:3px; 
 QSlider::handle:horizontal { width:14px; margin:-4px 0; border-radius:7px; background:#4ea7ff; }
 QScrollArea { border:0; }
 QTabWidget::pane { border:1px solid #2a2f3a; border-radius:6px; }
-QTabBar::tab { background:#151922; padding:9px 8px; border:0; border-bottom:2px solid transparent; }
+QTabBar::tab { background:#151922; padding:9px 6px; border:0; border-bottom:2px solid transparent; }
 QSplitter::handle:horizontal { background:#2a2f3a; margin:0 3px; }
 QPushButton::menu-indicator { image:none; }
 QTabBar::tab:selected { border-bottom:2px solid #4ea7ff; font-weight:bold; }
@@ -145,6 +148,14 @@ class EditorPage(QWidget):
             metrics.addWidget(label, 1)
             self.metrics.append(label)
         button("Add Video", self.add_dialog, metrics)
+        self.project_button = QPushButton("Project ▾")
+        self.project_button.setObjectName("blue")
+        projects = QMenu(self.project_button)
+        projects.aboutToShow.connect(lambda: self.fill_project_menu(projects))
+        self.project_button.setMenu(projects)
+        metrics.addWidget(self.project_button)
+        self._slot: int | None = None
+        self.project_file = data_dir() / "projects.json"
         self.surface = VideoSurface()
         self.surface.setAttribute(Qt.WidgetAttribute.WA_NativeWindow)
         self.surface.setAttribute(Qt.WidgetAttribute.WA_DontCreateNativeAncestors)
@@ -234,6 +245,7 @@ class EditorPage(QWidget):
 
         mode_tab, video_tab, audio_tab, compression_tab, merge_tab = map(
             page, ("Mode", "Video", "Audio", "Compression", "Merge"))
+        tabs.addTab(ResourcePanel(), "Usage")
 
         self.list = QListWidget()
         self.list.setIconSize(QSize(96, 54))
@@ -308,7 +320,7 @@ class EditorPage(QWidget):
                 (",", lambda: self.step_frame(True)), (".", lambda: self.step_frame(False)),
                 ("Up", lambda: self.jump(False)), ("Down", lambda: self.jump(True)),
                 ("+|=", lambda: self.timeline.zoom(0.5)), ("-", lambda: self.timeline.zoom(2)),
-                ("0", lambda: self.timeline.fit()), ("S", self.save_frame)):
+                ("0", lambda: self.timeline.fit()), ("S", self.save_frame), ("Ctrl+S", self.quick_save)):
             for key in keys.split("|"):
                 shortcut = QShortcut(QKeySequence(key), self)
                 shortcut.setContext(Qt.ShortcutContext.WidgetWithChildrenShortcut)
@@ -335,6 +347,119 @@ class EditorPage(QWidget):
         if self.controller is not None and self.clip:
             self.controller.pause()
         super().hideEvent(event)
+
+    # --- projects ---
+    def fill_project_menu(self, menu: QMenu) -> None:
+        menu.clear()
+        slots = load_slots(self.project_file)
+
+        def title(number, project):
+            return f"Project {number + 1}: " + (
+                f"{project.get('name', '?')}  ({project.get('saved', '')})" if project else "empty")
+
+        for heading, slot_action, needs_project in (
+                ("Save to", self.save_project, False), ("Open", self.load_project, True),
+                ("Delete", self.delete_project, True)):
+            sub = menu.addMenu(heading)
+            for number, project in enumerate(slots):
+                action = sub.addAction(title(number, project))
+                action.setEnabled(bool(project) if needs_project else bool(self.clips))
+                action.triggered.connect(lambda _=False, n=number, run=slot_action: run(n))
+
+    def quick_save(self) -> None:
+        """Ctrl+S: the open project, otherwise the first empty slot."""
+        slot = self._slot
+        if slot is None:
+            empty = [n for n, p in enumerate(load_slots(self.project_file)) if not p]
+            if not empty:
+                QMessageBox.information(self, "All slots are full",
+                                        "Use Project ▾ > Save to and pick one to replace.")
+                return
+            slot = empty[0]
+        self.save_project(slot)
+
+    def project_data(self) -> dict:
+        self.store_preset()
+        first = Path(self.clips[0].info.path).stem
+        more = f" +{len(self.clips) - 1}" if len(self.clips) > 1 else ""
+        return {
+            "name": first[:40] + more, "saved": datetime.now().strftime("%d %b %H:%M"),
+            "current": self.clips.index(self.clip) if self.clip in self.clips else 0,
+            "job_mode": self.job_mode.currentData(), "preset_mode": self.preset.currentData(),
+            "settings": [w.currentData() for w in self.widgets()], "value": self.value.value(),
+            "split": self.split.isChecked(),
+            "clips": [{"path": str(c.info.path), "mode": c.mode, "markers": c.markers,
+                       "selected": c.selected, "preset": c.preset} for c in self.clips]}
+
+    def save_project(self, slot: int) -> None:
+        if not self.clips:
+            return
+        old = load_slots(self.project_file)[slot]
+        if old and slot != self._slot and QMessageBox.question(
+                self, "Replace project", f"Replace \"{old.get('name')}\"?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            save_slot(self.project_file, slot, self.project_data())
+        except OSError as exc:
+            QMessageBox.warning(self, "Could not save project", str(exc))
+            return
+        self._slot = slot
+        self.project_button.setText(f"Project {slot + 1} ✓ ▾")
+
+    def delete_project(self, slot: int) -> None:
+        if QMessageBox.question(self, "Delete project", f"Delete project {slot + 1}?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            save_slot(self.project_file, slot, None)
+        except OSError as exc:
+            QMessageBox.warning(self, "Could not delete project", str(exc))
+            return
+        if slot == self._slot:
+            self._slot = None
+            self.project_button.setText("Project ▾")
+
+    def load_project(self, slot: int) -> None:
+        project = load_slots(self.project_file)[slot]
+        if not project or self._process is not None:
+            return
+        if self.clips and QMessageBox.question(
+                self, "Open project", "Replace the clips now in the editor?") \
+                != QMessageBox.StandardButton.Yes:
+            return
+        self.clip = None
+        self.clips.clear()
+        self.list.clear()
+        saved = {c["path"]: c for c in project["clips"]}
+        missing = [p for p in saved if not Path(p).is_file()]
+        self.add_files([p for p in saved if p not in missing])
+        for clip in self.clips:
+            data = saved.get(str(clip.info.path), {})
+            markers = [t for t in data.get("markers", []) if 0 < t < clip.info.duration]
+            flags = data.get("selected", [])[:len(markers) + 1]
+            clip.markers[:] = markers
+            clip.selected[:] = flags + [False] * (len(markers) + 1 - len(flags))
+            clip.mode = data.get("mode", "cut")
+            clip.preset = data.get("preset")
+        for combo, value in ((self.job_mode, project.get("job_mode")),
+                             (self.preset, project.get("preset_mode")),
+                             *zip(self.widgets(), project.get("settings", []))):
+            index = combo.findData(value)
+            if index >= 0:
+                combo.setCurrentIndex(index)
+        self.value.setValue(project.get("value", self.value.value()))
+        self.split.setChecked(bool(project.get("split")))
+        if self.clips:
+            self.clip = None
+            self.list.setCurrentRow(-1)
+            self.list.setCurrentRow(min(project.get("current", 0), len(self.clips) - 1))
+        self._slot = slot
+        self.project_button.setText(f"Project {slot + 1} ▾")
+        if missing:
+            self._slot = None  # do not silently overwrite the project with fewer clips
+            self.project_button.setText("Project ▾")
+            QMessageBox.warning(self, "Files not found", "\n".join(missing))
 
     # --- clips ---
     def add_dialog(self) -> None:
@@ -465,7 +590,7 @@ class EditorPage(QWidget):
             "Space: play / pause", "A or M: add marker    Delete: remove marker",
             "Left / Right: 1 s    with Shift: 10 s", ", and . : one frame",
             "Up / Down: previous / next marker", "+ and - : zoom    0: fit",
-            "Ctrl+Z / Ctrl+Y: undo / redo", "S: save frame")))
+            "Ctrl+Z / Ctrl+Y: undo / redo", "S: save frame    Ctrl+S: save project")))
 
     def sync_scrollbar(self) -> None:
         t = self.timeline
